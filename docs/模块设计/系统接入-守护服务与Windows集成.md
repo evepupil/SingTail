@@ -29,8 +29,8 @@
 ## 4. 当前实现
 
 - `internal/daemon/server.go` & `traffic_tracker.go`：默认零模拟数据生产模式启动，提供组织授权、凭据导入、组织移除、浏览器唤起与 `privileged` 状态上报；每 1 秒采样的流量统计仅分离记入真正经过出口节点的字节增量，排除直连/本地代理/拦截干扰并支持按需同步系统服务开机自启配置。
-- `internal/syswin/` & `cmd/singtail-desktop/`：桌面端启动若检测到本机 4189 端口无响应且未安装/未运行系统服务，自动发起一次 UAC 授权（GUI 无闪黑窗）完成 `SingTailService` 安装（便携目录自动绑定同级 `data/`）并拉起后台服务，后续开机自启后普通双击桌面图标零弹窗直连；若用户拒绝提权，仍可进入普通模式并支持在横幅按钮或点击 TUN 开关时随时一键授权热切换至后台服务。
-- `cmd/singtail-service/main.go`：支持跨平台默认数据目录解析、`-listen`、`-data-dir`、`-web-dir`、`-install`、`-start`、`-uninstall` 及后台服务宿主模式。
+- `internal/syswin/` & `cmd/singtail-desktop/`：桌面端启动通过基于命名内核互斥体（Windows `singleinstance_windows.go`）与 `flock` 文件锁（macOS/Unix `singleinstance_unix.go`）实现单实例防重与前台唤醒；若检测到本机 4189 端口无响应且未安装/未运行系统服务，自动发起一次 UAC 授权（GUI 无闪黑窗）完成 `SingTailService` 安装（便携目录自动绑定同级 `data/`）并拉起后台服务，后续开机自启后普通双击桌面图标零弹窗直连；若用户拒绝提权，仍可进入普通模式并支持在横幅按钮或点击 TUN 开关时随时一键授权热切换至后台服务。
+- `cmd/singtail-service/main.go`：先抢占监听端口防止服务多开竞争数据库，支持跨平台默认数据目录解析、`-listen`、`-data-dir`、`-web-dir`、`-install`、`-start`、`-uninstall` 及后台服务宿主模式。
 - `internal/daemon/server_test.go` & `internal/syswin/syswin_test.go`：全量单测与竞态测试全部通过。
 
 ## 5. 验证方式

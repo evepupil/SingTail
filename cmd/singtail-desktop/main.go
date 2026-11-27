@@ -411,6 +411,14 @@ func main() {
 	}
 
 	resolvedDataDir := resolveDesktopDataDir(*dataDir)
+	instanceGuard, isPrimary, lockErr := syswin.AcquireDesktopSingleInstance(resolvedDataDir, nil)
+	if lockErr != nil {
+		log.Printf("single-instance check warning: %v", lockErr)
+	} else if !isPrimary {
+		return
+	}
+	defer instanceGuard.Release()
+
 	resolvedServiceDir := resolveServiceBindDataDir(*dataDir)
 	staticFS, err := fs.Sub(embeddedFrontend, "frontendDist")
 	if err != nil {

@@ -135,3 +135,36 @@ func TestRunTrayStopsOnChannelClose(t *testing.T) {
 		t.Fatal("RunTray() did not exit after stopCh closed")
 	}
 }
+
+func TestSingleInstanceLockAndWakeup(t *testing.T) {
+	lockDir := t.TempDir()
+	woke := make(chan struct{}, 1)
+	g1, ok1, err1 := acquireSingleInstanceForTest(lockDir, func() {
+		select {
+		case woke <- struct{}{}:
+		default:
+		}
+	})
+	if err1 != nil || !ok1 || g1 == nil {
+		t.Fatalf("first acquireSingleInstanceForTest failed: ok=%v err=%v", ok1, err1)
+	}
+
+	g2, ok2, err2 := acquireSingleInstanceForTest(lockDir, nil)
+	if err2 != nil || ok2 || g2 != nil {
+		t.Fatalf("second acquireSingleInstanceForTest should be rejected: ok=%v err=%v", ok2, err2)
+	}
+
+	select {
+	case <-woke:
+	case <-time.After(time.Second):
+		t.Fatal("expected existing instance wakeup callback to fire")
+	}
+
+	g1.Release()
+
+	g3, ok3, err3 := acquireSingleInstanceForTest(lockDir, nil)
+	if err3 != nil || !ok3 || g3 == nil {
+		t.Fatalf("acquireSingleInstanceForTest after Release failed: ok=%v err=%v", ok3, err3)
+	}
+	g3.Release()
+}

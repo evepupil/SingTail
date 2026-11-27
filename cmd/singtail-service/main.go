@@ -186,6 +186,11 @@ func serve(stopCh <-chan struct{}, listenAddr, dataDir, webDir string, realProbe
 		staticFS = os.DirFS(trimmedWeb)
 	}
 
+	ln, err := net.Listen("tcp", listenAddr)
+	if err != nil {
+		return fmt.Errorf("singtail-service already running or port busy on %s: %w", listenAddr, err)
+	}
+
 	srv, err := daemon.NewServerWithOptions(daemon.Options{
 		DataDir:          dataDir,
 		StaticFS:         staticFS,
@@ -193,16 +198,12 @@ func serve(stopCh <-chan struct{}, listenAddr, dataDir, webDir string, realProbe
 		DemoMode:         demo,
 	})
 	if err != nil {
+		_ = ln.Close()
 		return err
 	}
 	defer func() {
 		_ = srv.Close()
 	}()
-
-	ln, err := net.Listen("tcp", listenAddr)
-	if err != nil {
-		return fmt.Errorf("listen %s: %w", listenAddr, err)
-	}
 
 	httpSrv := &http.Server{
 		Addr:              listenAddr,

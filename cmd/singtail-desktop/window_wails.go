@@ -42,7 +42,11 @@ func runDesktopWindow(staticFS fs.FS, apiHandler http.Handler, apiBaseURL string
 		wailsRuntime.WindowUnminimise(ctx)
 		wailsRuntime.WindowShow(ctx)
 		wailsRuntime.Show(ctx)
+		wailsRuntime.WindowSetAlwaysOnTop(ctx, true)
+		wailsRuntime.WindowSetAlwaysOnTop(ctx, false)
 	}
+	syswin.SetSingleInstanceActivateHandler(showMainWindow)
+	defer syswin.SetSingleInstanceActivateHandler(nil)
 
 	quitApp := func() {
 		closeStop()
