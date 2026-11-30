@@ -2,7 +2,9 @@ package daemon
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -506,5 +508,51 @@ func TestProbeAndSavePublicIPSkipsDirectMode(t *testing.T) {
 	after := decodeSnapshot(t, doReq(t, srv, http.MethodGet, "/api/snapshot", nil))
 	if after.ExitNodes[0].PublicIP != "43.153.149.111" {
 		t.Fatalf("expected direct mode to preserve PublicIP 43.153.149.111, got %q", after.ExitNodes[0].PublicIP)
+	}
+}
+
+func TestFormatTunStartErrorAndOfflineBanner(t *testing.T) {
+	msg := formatTunStartError("圣何塞节点", errors.New("出口未能连通公网（Tailscale 出口暂未连通），未开启虚拟网卡: "+context.DeadlineExceeded.Error()))
+	if strings.Contains(msg, "context deadline exceeded") {
+		t.Fatalf("expected raw context deadline error stripped, got %q", msg)
+	}
+	if !strings.Contains(msg, "圣何塞节点") || !strings.Contains(msg, "已保持关闭") {
+		t.Fatalf("unexpected formatted tun start error: %q", msg)
+	}
+
+	privMsg := formatTunStartError("圣何塞节点", errors.New("启动虚拟网卡失败（需要管理员/系统服务权限）: access denied"))
+	if !strings.Contains(privMsg, "管理员/系统服务权限") {
+		t.Fatalf("expected privilege error preserved, got %q", privMsg)
+	}
+
+	srv, err := NewServerWithOptions(Options{
+		DataDir:          t.TempDir(),
+		RealNetworkProbe: true,
+		DemoMode:         false,
+	})
+	if err != nil {
+		t.Fatalf("NewServerWithOptions failed: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	// When no online exit nodes exist, POST /api/tun fails fast and records a rollback BannerNotice.
+	rec := doReq(t, srv, http.MethodPost, "/api/tun", contract.SetTunRequest{Enabled: true})
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when no online exit nodes exist, got %d: %s", rec.Code, rec.Body.String())
+	}
+	snap := decodeSnapshot(t, doReq(t, srv, http.MethodGet, "/api/snapshot", nil))
+	if snap.TunEnabled || snap.TunPending {
+		t.Fatalf("expected TunEnabled=false and TunPending=false, got enabled=%v pending=%v", snap.TunEnabled, snap.TunPending)
+	}
+	if snap.BannerNotice == nil || snap.BannerNotice.Kind != "rollback" {
+		t.Fatalf("expected persistent rollback banner on failed tun start, got %+v", snap.BannerNotice)
+	}
+
+	// Simulate in-flight tun transition lock returning 409 immediately instead of queueing.
+	srv.tunMu.Lock()
+	conflictRec := doReq(t, srv, http.MethodPost, "/api/tun", contract.SetTunRequest{Enabled: true})
+	srv.tunMu.Unlock()
+	if conflictRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 while tun toggle already in flight, got %d", conflictRec.Code)
 	}
 }

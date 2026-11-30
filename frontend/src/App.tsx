@@ -17,7 +17,9 @@ import {
 } from "./services/daemonClient";
 import {
   getActiveExit,
+  getTunStatusDisplay,
   type ModalKind,
+  type TunPendingAction,
   type ViewId,
 } from "./state/selectors";
 import type {
@@ -79,16 +81,19 @@ export function App() {
   const [connPaused, setConnPaused] = useState(false);
   const [pinging, setPinging] = useState(false);
   const [refreshingProviders, setRefreshingProviders] = useState(false);
+  const [tunActionPending, setTunActionPending] = useState<TunPendingAction>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
 
   const toastTimerRef = useRef<number | undefined>(undefined);
   const pollInFlightRef = useRef(false);
   const periodRef = useRef<TrafficPeriodKey>(trafficPeriod);
   const connPausedRef = useRef(connPaused);
+  const tunPendingRef = useRef<TunPendingAction>(tunActionPending);
   const versionRef = useRef(0);
 
   periodRef.current = trafficPeriod;
   connPausedRef.current = connPaused;
+  tunPendingRef.current = tunActionPending;
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
@@ -102,9 +107,12 @@ export function App() {
   const showToast = useCallback((message: string, isError = false) => {
     window.clearTimeout(toastTimerRef.current);
     setToast({ id: Date.now(), message, isError });
-    toastTimerRef.current = window.setTimeout(() => {
-      setToast(null);
-    }, 2800);
+    toastTimerRef.current = window.setTimeout(
+      () => {
+        setToast(null);
+      },
+      isError ? 5000 : 2800,
+    );
   }, []);
 
   useEffect(() => {
@@ -124,8 +132,13 @@ export function App() {
             : incoming.traffic;
         const nextConnections =
           connPausedRef.current && prev ? prev.connections : incoming.connections;
+        const nextBannerNotice =
+          tunPendingRef.current !== null && !incoming.bannerNotice && prev?.bannerNotice
+            ? prev.bannerNotice
+            : incoming.bannerNotice;
         return {
           ...incoming,
+          bannerNotice: nextBannerNotice,
           traffic: nextTraffic,
           connections: nextConnections,
         };
@@ -262,23 +275,55 @@ export function App() {
     [loadSnapshot],
   );
 
-  const handleToggleTun = useCallback(() => {
-    if (!snapshot) {
+  const handleToggleTun = useCallback(async () => {
+    if (!snapshot || tunPendingRef.current !== null || snapshot.tunPending) {
       return;
     }
     const nextEnabled = !snapshot.tunEnabled;
-    if (nextEnabled && snapshot.privileged === false) {
-      void runMutation(async () => {
-        await daemonClient.elevatePrivilege();
-        return daemonClient.setTun(true);
-      }, "已授权后台服务并开启 TUN");
-      return;
+    const pendingAction: TunPendingAction = nextEnabled ? "enabling" : "disabling";
+    const active = getActiveExit(snapshot.exitNodes, snapshot.activeExitId);
+
+    tunPendingRef.current = pendingAction;
+    setTunActionPending(pendingAction);
+    if (nextEnabled) {
+      setSnapshot((prev) =>
+        prev
+          ? {
+              ...prev,
+              tunPending: true,
+              bannerNotice: {
+                kind: "verifying",
+                text:
+                  snapshot.routingMode === "direct"
+                    ? "正在开启虚拟网卡并启动内核…"
+                    : `正在开启虚拟网卡并核验 ${active?.label ?? "当前出口"} 连通性…`,
+              },
+            }
+          : prev,
+      );
     }
-    void runMutation(
-      () => daemonClient.setTun(nextEnabled),
-      nextEnabled ? "TUN 已开启" : "TUN 已关闭",
-    );
-  }, [snapshot, runMutation]);
+
+    try {
+      const data =
+        nextEnabled && snapshot.privileged === false
+          ? await runMutation(async () => {
+              await daemonClient.elevatePrivilege();
+              return daemonClient.setTun(true);
+            }, "已授权后台服务并开启 TUN")
+          : await runMutation(
+              () => daemonClient.setTun(nextEnabled),
+              nextEnabled ? "TUN 已开启" : "TUN 已关闭",
+            );
+      if (!data) {
+        tunPendingRef.current = null;
+        setTunActionPending(null);
+        await loadSnapshot(periodRef.current);
+      }
+    } finally {
+      tunPendingRef.current = null;
+      setTunActionPending(null);
+    }
+  }, [snapshot, runMutation, loadSnapshot]);
 
   const handleElevatePrivilege = useCallback(() => {
     void runMutation(
@@ -541,6 +586,11 @@ export function App() {
   const activeExit = snapshot
     ? getActiveExit(snapshot.exitNodes, snapshot.activeExitId)
     : undefined;
+  const tunStatus = getTunStatusDisplay(
+    Boolean(snapshot?.tunEnabled),
+    snapshot?.tunPending,
+    tunActionPending,
+  );
 
   const navItems: ReadonlyArray<{
     id: ViewId;
@@ -751,16 +801,15 @@ export function App() {
           <aside id="sidebar-rail" className="sidebar-rail">
             <div className="rail-engine-box">
               <div className="engine-top-row">
-                <div className="engine-status-label">
-                  <span
-                    className={`status-dot ${snapshot?.tunEnabled ? "is-on" : ""}`}
-                  />
-                  <span>{snapshot?.tunEnabled ? "TUN 已开启" : "已关闭"}</span>
+                <div className="engine-status-label" data-testid="tun-status-label">
+                  <span className={tunStatus.dotClass} />
+                  <span>{tunStatus.label}</span>
                 </div>
                 <SharpSwitch
                   checked={Boolean(snapshot?.tunEnabled)}
-                  onToggle={handleToggleTun}
+                  onToggle={() => void handleToggleTun()}
                   disabled={!snapshot}
+                  pending={tunStatus.pending}
                   ariaLabel="总开关"
                   testId="switch-master-tun"
                 />

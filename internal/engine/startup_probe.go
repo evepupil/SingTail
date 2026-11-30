@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-const startupProbeTimeout = 6 * time.Second
+const startupProbeTimeout = 4 * time.Second
 
 type egressProbeFn func(ctx context.Context, proxyAddr string) (string, error)
 

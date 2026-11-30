@@ -16,6 +16,7 @@ type Controller struct {
 	prober       IPProber
 	demoMode     bool
 	tunEnabled   bool
+	tunPending   bool
 	mode         contract.RoutingMode
 	activeExitID string
 	verifyingID  string
@@ -59,6 +60,20 @@ func (ctrl *Controller) SetTun(enabled bool) {
 	ctrl.mu.Lock()
 	defer ctrl.mu.Unlock()
 	ctrl.tunEnabled = enabled
+}
+
+// SetTunPending records whether a TUN start or stop transition is currently in flight.
+func (ctrl *Controller) SetTunPending(pending bool) {
+	ctrl.mu.Lock()
+	defer ctrl.mu.Unlock()
+	ctrl.tunPending = pending
+}
+
+// IsTunPending reports whether a TUN start or stop transition is currently in flight.
+func (ctrl *Controller) IsTunPending() bool {
+	ctrl.mu.RLock()
+	defer ctrl.mu.RUnlock()
+	return ctrl.tunPending
 }
 
 // SetMode updates the traffic routing mode.

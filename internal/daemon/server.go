@@ -39,7 +39,7 @@ const (
 	sampleInterval     = 1 * time.Second
 	bytesPerMB         = 1024 * 1024
 	exitSwitchTimeout  = 15 * time.Second
-	runtimeStartTimout = 50 * time.Second
+	runtimeStartTimout = 45 * time.Second
 	providerFetchLimit = 16 << 20
 )
 
@@ -319,17 +319,36 @@ func (s *Server) handleSetTun(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.tunMu.Lock()
+	if !s.tunMu.TryLock() {
+		writeJSONError(w, http.StatusConflict, "虚拟网卡正在切换中，请稍候")
+		return
+	}
 	defer s.tunMu.Unlock()
 
 	if req.Enabled && s.shouldManageSingBox() {
-		if !hasAnyOnlineNode(s.tailnet.ListOrgs(), s.tailnet.ListExitNodes()) {
-			writeJSONError(w, http.StatusBadRequest, "请先挂载包含在线出口节点的 Tailscale 组织")
+		orgs := s.tailnet.ListOrgs()
+		nodes := s.tailnet.ListExitNodes()
+		if !hasAnyOnlineNode(orgs, nodes) {
+			msg := "请先挂载包含在线出口节点的 Tailscale 组织"
+			s.ctrl.SetBanner(&contract.BannerNotice{Kind: "rollback", Text: msg})
+			writeJSONError(w, http.StatusBadRequest, msg)
+			return
+		}
+		s.ensureActiveExitSelected()
+		_, mode, activeExitID, _, _ := s.ctrl.State()
+		activeNode, hasActive := findExitNodeByID(nodes, activeExitID)
+		activeLabel := resolveNodeLabel(activeNode, activeExitID)
+		if mode != contract.ModeDirect && hasActive && !activeNode.Online {
+			msg := fmt.Sprintf("当前出口节点 %s 已离线，无法开启虚拟网卡，请切换其他在线节点或改用直连模式", activeLabel)
+			s.ctrl.SetBanner(&contract.BannerNotice{Kind: "rollback", Text: msg})
+			writeJSONError(w, http.StatusBadRequest, msg)
 			return
 		}
 		if s.rt == nil || !s.rt.IsRunning() {
 			if extPath := findExternalSingBoxProcess(); extPath != "" {
-				writeJSONError(w, http.StatusConflict, fmt.Sprintf("检测到系统中已有外部 sing-box 正在运行（%s），请先停止旧进程再开启 TUN", extPath))
+				msg := fmt.Sprintf("检测到系统中已有外部 sing-box 正在运行（%s），请先停止旧进程再开启 TUN", extPath)
+				s.ctrl.SetBanner(&contract.BannerNotice{Kind: "rollback", Text: msg})
+				writeJSONError(w, http.StatusConflict, msg)
 				return
 			}
 		}
@@ -337,14 +356,47 @@ func (s *Server) handleSetTun(w http.ResponseWriter, r *http.Request) {
 
 	if s.shouldManageSingBox() {
 		_, mode, activeExitID, _, _ := s.ctrl.State()
+		activeNode, _ := findExitNodeByID(s.tailnet.ListExitNodes(), activeExitID)
+		activeLabel := resolveNodeLabel(activeNode, activeExitID)
+
+		s.ctrl.SetTunPending(true)
+		defer s.ctrl.SetTunPending(false)
+		if req.Enabled {
+			bannerText := "正在开启虚拟网卡并启动内核…"
+			if mode != contract.ModeDirect && activeLabel != "" {
+				bannerText = fmt.Sprintf("正在开启虚拟网卡并核验 %s 出口连通性…", activeLabel)
+			}
+			s.ctrl.SetBanner(&contract.BannerNotice{
+				Kind: "verifying",
+				Text: bannerText,
+			})
+		} else {
+			s.ctrl.SetBanner(&contract.BannerNotice{
+				Kind: "verifying",
+				Text: "正在关闭虚拟网卡…",
+			})
+		}
+
 		runCtx, cancel := context.WithTimeout(context.Background(), runtimeStartTimout)
 		err := s.applySingBoxRuntimeWithTun(runCtx, activeExitID, req.Enabled)
 		cancel()
 		if err != nil {
+			if req.Enabled {
+				s.ctrl.SetTun(false)
+				errMsg := formatTunStartError(activeLabel, err)
+				s.ctrl.SetBanner(&contract.BannerNotice{
+					Kind: "rollback",
+					Text: errMsg,
+				})
+				writeJSONError(w, http.StatusInternalServerError, errMsg)
+				return
+			}
+			s.ctrl.ClearBanner()
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 		s.ctrl.SetTun(req.Enabled)
+		s.ctrl.ClearBanner()
 		if !req.Enabled {
 			s.ctrl.SetConnections(nil)
 			s.resetClashTotals()
@@ -353,6 +405,7 @@ func (s *Server) handleSetTun(w http.ResponseWriter, r *http.Request) {
 		}
 	} else {
 		s.ctrl.SetTun(req.Enabled)
+		s.ctrl.ClearBanner()
 	}
 
 	if err := s.saveState(); err != nil {
@@ -1109,6 +1162,7 @@ func (s *Server) buildSnapshot(period contract.TrafficPeriodKey) (contract.Dashb
 
 	return contract.DashboardSnapshot{
 		TunEnabled:      tunEnabled,
+		TunPending:      s.ctrl.IsTunPending(),
 		Privileged:      !s.shouldManageSingBox() || syswin.IsElevated() || syswin.IsWindowsService(),
 		CoreAvailable:   s.coreAvailable,
 		CoreVersion:     s.coreVersion,
@@ -1333,6 +1387,31 @@ func findExitNodeByID(nodes []contract.ExitNode, id string) (contract.ExitNode, 
 		}
 	}
 	return contract.ExitNode{}, false
+}
+
+func resolveNodeLabel(node contract.ExitNode, fallbackID string) string {
+	if label := strings.TrimSpace(node.Label); label != "" {
+		return label
+	}
+	if host := strings.TrimSpace(node.Hostname); host != "" {
+		return host
+	}
+	return strings.TrimSpace(fallbackID)
+}
+
+func formatTunStartError(activeLabel string, err error) string {
+	if err == nil {
+		return ""
+	}
+	raw := strings.TrimSpace(err.Error())
+	cleaned := strings.TrimSuffix(raw, ": "+context.DeadlineExceeded.Error())
+	if strings.Contains(raw, "出口未能连通公网") || strings.Contains(raw, "核验出口时网络内核退出") {
+		if activeLabel != "" {
+			return fmt.Sprintf("出口节点「%s」不通，已保持关闭（%s）。请切换其他在线节点或改用直连模式", activeLabel, cleaned)
+		}
+		return fmt.Sprintf("%s。请切换其他在线节点或改用直连模式", cleaned)
+	}
+	return raw
 }
 
 func hasRequestBody(r *http.Request) bool {

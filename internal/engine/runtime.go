@@ -24,7 +24,8 @@ import (
 )
 
 const (
-	clashReadyTimeout  = 45 * time.Second
+	clashReadyTimeout  = 20 * time.Second
+	exitReadyTimeout   = 15 * time.Second
 	clashPollInterval  = 150 * time.Millisecond
 	clashConnTimeout   = 1200 * time.Millisecond
 	singBoxCheckTimout = 10 * time.Second
@@ -310,7 +311,10 @@ func (r *Runtime) ApplyRuntime(ctx context.Context, req RuntimeApplyRequest) err
 		}
 	}
 	if verifyStartupExit {
-		if err := waitForExitReady(readyCtx, clashBaseURL, clashModeName(req.Mode), DefaultMixedProxy, doneCh); err != nil {
+		exitCtx, exitCancel := context.WithTimeout(ctx, exitReadyTimeout)
+		err := waitForExitReady(exitCtx, clashBaseURL, clashModeName(req.Mode), DefaultMixedProxy, doneCh)
+		exitCancel()
+		if err != nil {
 			_ = r.stopLocked()
 			return err
 		}

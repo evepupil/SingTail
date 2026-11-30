@@ -126,6 +126,7 @@ export interface SystemSettings {
 
 export interface DashboardSnapshot {
   tunEnabled: boolean;
+  tunPending?: boolean;
   privileged?: boolean;
   coreAvailable: boolean;
   coreVersion?: string;

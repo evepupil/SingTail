@@ -287,3 +287,42 @@ export function buildCmdkItems(
       it.sub.toLowerCase().includes(q),
   );
 }
+
+export type TunPendingAction = "enabling" | "disabling" | null;
+
+export function getTunStatusDisplay(
+  tunEnabled: boolean,
+  tunPending: boolean | undefined,
+  localPending: TunPendingAction,
+): {
+  label: string;
+  dotClass: string;
+  pending: boolean;
+} {
+  if (localPending === "enabling" || (!tunEnabled && tunPending)) {
+    return {
+      label: "正在开启…",
+      dotClass: "status-dot is-amber is-pending",
+      pending: true,
+    };
+  }
+  if (localPending === "disabling" || (tunEnabled && tunPending)) {
+    return {
+      label: "正在关闭…",
+      dotClass: "status-dot is-amber is-pending",
+      pending: true,
+    };
+  }
+  if (tunEnabled) {
+    return {
+      label: "TUN 已开启",
+      dotClass: "status-dot is-on",
+      pending: false,
+    };
+  }
+  return {
+    label: "已关闭",
+    dotClass: "status-dot",
+    pending: false,
+  };
+}

@@ -15,6 +15,7 @@ import {
   getActiveExit,
   getExitIpDisplay,
   getLatencyMeta,
+  getTunStatusDisplay,
 } from "./selectors";
 
 const SAMPLE_EXITS: ExitNode[] = [
@@ -301,5 +302,43 @@ describe("connection and cmdk selectors", () => {
     const filtered = buildCmdkItems(SAMPLE_EXITS, "GolfJoy");
     expect(filtered).toHaveLength(1);
     expect(filtered[0]?.cmd).toBe("exit:ts-us-macmini");
+  });
+});
+
+describe("getTunStatusDisplay", () => {
+  it("shows enabling and disabling pending states with amber pulsing dot", () => {
+    expect(getTunStatusDisplay(false, false, "enabling")).toEqual({
+      label: "正在开启…",
+      dotClass: "status-dot is-amber is-pending",
+      pending: true,
+    });
+    expect(getTunStatusDisplay(false, true, null)).toEqual({
+      label: "正在开启…",
+      dotClass: "status-dot is-amber is-pending",
+      pending: true,
+    });
+    expect(getTunStatusDisplay(true, false, "disabling")).toEqual({
+      label: "正在关闭…",
+      dotClass: "status-dot is-amber is-pending",
+      pending: true,
+    });
+    expect(getTunStatusDisplay(true, true, null)).toEqual({
+      label: "正在关闭…",
+      dotClass: "status-dot is-amber is-pending",
+      pending: true,
+    });
+  });
+
+  it("shows steady on and off states when not pending", () => {
+    expect(getTunStatusDisplay(true, false, null)).toEqual({
+      label: "TUN 已开启",
+      dotClass: "status-dot is-on",
+      pending: false,
+    });
+    expect(getTunStatusDisplay(false, undefined, null)).toEqual({
+      label: "已关闭",
+      dotClass: "status-dot",
+      pending: false,
+    });
   });
 });

@@ -460,6 +460,18 @@ func TestSwitchExitTimeoutRollback(t *testing.T) {
 	if cleared != nil {
 		t.Fatalf("expected cleared banner, got %+v", cleared)
 	}
+
+	if ctrl.IsTunPending() {
+		t.Fatal("expected IsTunPending=false initially")
+	}
+	ctrl.SetTunPending(true)
+	if !ctrl.IsTunPending() {
+		t.Fatal("expected IsTunPending=true after SetTunPending(true)")
+	}
+	ctrl.SetTunPending(false)
+	if ctrl.IsTunPending() {
+		t.Fatal("expected IsTunPending=false after SetTunPending(false)")
+	}
 }
 
 func TestSwitchExitSkipVerifyAndContextTimeout(t *testing.T) {
