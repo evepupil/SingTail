@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -35,13 +36,14 @@ func TestGenerateSingBoxConfigComplete(t *testing.T) {
 		{ID: "r-final", Type: contract.RuleFinal, Payload: "默认兜底", Action: contract.ActionExit, Enabled: true},
 	}
 	providers := []contract.RuleProvider{
+		{Tag: "geoip-cn", URL: "https://example.com/geoip-cn.srs"},
 		{Tag: "geosite-cn", URL: "https://example.com/geosite-cn.srs"},
+		{Tag: "geosite-geolocation-!cn", URL: "https://example.com/geolocation-not-cn.srs"},
 		{Tag: "geosite-category-ads-all", URL: "https://example.com/ads.srs"},
 	}
-	settings := contract.SystemSettings{
-		FallbackProxyEnabled: true,
-		FallbackProxyAddr:    "127.0.0.1:7897",
-	}
+	settings := contract.DefaultSystemSettings()
+	settings.FallbackProxyEnabled = true
+	settings.FallbackProxyAddr = "127.0.0.1:7897"
 
 	raw, err := GenerateSingBoxConfigWithOptions(orgs, nodes, "ts-sg-relay", contract.ModeRule, rules, providers, settings, ConfigOptions{
 		TargetGOOS: "windows",
@@ -76,21 +78,23 @@ func TestGenerateSingBoxConfigComplete(t *testing.T) {
 		t.Fatalf("expected 2 inbounds, got %d", len(inbounds))
 	}
 	tun := inbounds[0].(map[string]any)
-	if tun["interface_name"] != "singtail" || int(tun["mtu"].(float64)) != 1280 || tun["strict_route"] != false || tun["stack"] != "mixed" {
+	if tun["interface_name"] != "singtail" || int(tun["mtu"].(float64)) != DefaultTunMTU || tun["strict_route"] != false || tun["stack"] != "mixed" {
 		t.Fatalf("unexpected tun inbound: %+v", tun)
 	}
 	if !containsString(tun["address"].([]any), "172.19.0.5/30") {
 		t.Fatalf("missing tun address: %+v", tun["address"])
 	}
-	if !containsString(tun["route_exclude_address"].([]any), "100.64.0.0/10") {
-		t.Fatalf("missing 100.64.0.0/10 exclusion: %+v", tun["route_exclude_address"])
+	for _, cidr := range []string{"100.64.0.0/10", "192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12", "169.254.0.0/16", "224.0.0.0/4"} {
+		if !containsString(tun["route_exclude_address"].([]any), cidr) {
+			t.Fatalf("missing %s exclusion: %+v", cidr, tun["route_exclude_address"])
+		}
 	}
 	mixed := inbounds[1].(map[string]any)
 	if mixed["listen"] != "127.0.0.1" || int(mixed["listen_port"].(float64)) != DefaultMixedPort {
 		t.Fatalf("unexpected mixed inbound: %+v", mixed)
 	}
 
-	// Verify DNS
+	// Verify DNS: DoH defaults + evaluate/match_response for obscure domestic CDNs
 	dns := parsed["dns"].(map[string]any)
 	if dns["strategy"] != "ipv4_only" {
 		t.Fatalf("expected strategy ipv4_only, got %v", dns["strategy"])
@@ -99,9 +103,15 @@ func TestGenerateSingBoxConfigComplete(t *testing.T) {
 	if len(dnsServers) != 2 {
 		t.Fatalf("expected 2 dns servers, got %d", len(dnsServers))
 	}
+	cnDNS := dnsServers[0].(map[string]any)
+	if cnDNS["type"] != "https" || cnDNS["server"] != "223.5.5.5" || cnDNS["path"] != "/dns-query" {
+		t.Fatalf("unexpected default CN DNS server: %+v", cnDNS)
+	}
 	dnsRaw := string(raw)
-	if !strings.Contains(dnsRaw, `"223.5.5.5"`) || !strings.Contains(dnsRaw, `"1.1.1.1"`) || !strings.Contains(dnsRaw, `"tailscale.com"`) || !strings.Contains(dnsRaw, `"tailscale.io"`) {
-		t.Fatalf("missing expected DNS servers or tailscale bypass domains")
+	for _, needle := range []string{`"223.5.5.5"`, `"1.1.1.1"`, `"tailscale.com"`, `"tailscale.io"`, `"evaluate"`, `"match_response"`, `"geoip-cn"`} {
+		if !strings.Contains(dnsRaw, needle) {
+			t.Fatalf("missing expected DNS config %s", needle)
+		}
 	}
 
 	// Verify 1 endpoint per organization and active node IP selection
@@ -164,6 +174,213 @@ func TestGenerateSingBoxConfigComplete(t *testing.T) {
 	}
 	if strings.Contains(routeStr, "disabled-domain") {
 		t.Fatal("disabled rule should not be emitted")
+	}
+	// Verify port-53 DNS hijack and private-IP bypass come before sniff (150ms).
+	hijackIdx := strings.Index(routeStr, `"port":53`)
+	privateIdx := strings.Index(routeStr, `"ip_is_private":true`)
+	sniffIdx := strings.Index(routeStr, `"timeout":"150ms"`)
+	if hijackIdx < 0 || privateIdx < 0 || sniffIdx < 0 || !(hijackIdx < privateIdx && privateIdx < sniffIdx) {
+		t.Fatalf("expected port:53 -> ip_is_private -> sniff(150ms) ordering, got indices hijack=%d private=%d sniff=%d", hijackIdx, privateIdx, sniffIdx)
+	}
+}
+
+func TestNetworkTuningSettingsAndValidation(t *testing.T) {
+	orgs := []contract.Organization{{ID: "org-1", StateDir: "data/ts-state-org-1"}}
+	nodes := []contract.ExitNode{{ID: "ts-1", OrgID: "org-1", TailscaleIP: "100.64.0.10", Online: true}}
+	rules := []contract.Rule{
+		{ID: "r-proc", Type: contract.RuleProcessName, Payload: "YuanShen.exe", Action: contract.ActionDirect, Enabled: true},
+		{ID: "r-dom", Type: contract.RuleDomainSuffix, Payload: "example.org", Action: contract.ActionExit, Enabled: true},
+	}
+
+	// Custom tuning: MTU 1500, private exclude off + custom CIDR, system stack, sniff=0, findProcess=false,
+	// domain-based CN DoH (auto bootstrap), custom proxy DoH, video P2P/PCDN block on.
+	tuned := contract.DefaultSystemSettings()
+	tuned.TunMTU = 1500
+	tuned.TunExcludePrivate = false
+	tuned.TunExcludeCIDRs = []string{"192.168.50.0/24", "10.99.0.0/16", "192.168.50.0/24"}
+	tuned.TunStack = "system"
+	tuned.SniffTimeoutMs = 0
+	tuned.FindProcess = false
+	tuned.CnDNSServer = "https://doh.pub/dns-query"
+	tuned.ProxyDNSServer = "https://8.8.8.8/dns-query"
+	tuned.BlockVideoP2P = true
+
+	raw, err := GenerateSingBoxConfig(orgs, nodes, "ts-1", contract.ModeRule, rules, nil, tuned)
+	if err != nil {
+		t.Fatalf("GenerateSingBoxConfig with custom tuning failed: %v", err)
+	}
+	var parsed map[string]any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatalf("invalid json: %v", err)
+	}
+
+	tun := parsed["inbounds"].([]any)[0].(map[string]any)
+	if int(tun["mtu"].(float64)) != 1500 || tun["stack"] != "system" {
+		t.Fatalf("unexpected tuned tun inbound: %+v", tun)
+	}
+	excludes := tun["route_exclude_address"].([]any)
+	if len(excludes) != 3 || !containsString(excludes, "100.64.0.0/10") || !containsString(excludes, "192.168.50.0/24") || !containsString(excludes, "10.99.0.0/16") {
+		t.Fatalf("unexpected route_exclude_address when TunExcludePrivate=false: %+v", excludes)
+	}
+
+	dns := parsed["dns"].(map[string]any)
+	servers := dns["servers"].([]any)
+	if len(servers) != 3 {
+		t.Fatalf("expected bootstrap + cn + proxy DNS servers for domain-based DoH, got %d: %+v", len(servers), servers)
+	}
+	cnDNS := servers[1].(map[string]any)
+	if cnDNS["server"] != "doh.pub" || cnDNS["domain_resolver"] != dnsBootstrapTag {
+		t.Fatalf("expected doh.pub with dns-bootstrap resolver, got %+v", cnDNS)
+	}
+	proxyDNS := servers[2].(map[string]any)
+	if proxyDNS["server"] != "8.8.8.8" || proxyDNS["type"] != "https" || proxyDNS["detour"] != defaultExitTag {
+		t.Fatalf("unexpected proxy DNS server: %+v", proxyDNS)
+	}
+
+	route := parsed["route"].(map[string]any)
+	if route["find_process"] != false {
+		t.Fatalf("expected find_process=false, got %v", route["find_process"])
+	}
+	routeBytes, _ := json.Marshal(route["rules"])
+	routeStr := string(routeBytes)
+	if strings.Contains(routeStr, `"action":"sniff"`) {
+		t.Fatalf("expected sniff rule omitted when SniffTimeoutMs=0: %s", routeStr)
+	}
+	if !strings.Contains(routeStr, `"port":53`) {
+		t.Fatalf("expected port:53 hijack-dns retained when SniffTimeoutMs=0: %s", routeStr)
+	}
+	if strings.Contains(routeStr, "process_name") || strings.Contains(routeStr, "YuanShen.exe") {
+		t.Fatalf("expected process_name rules omitted when FindProcess=false: %s", routeStr)
+	}
+	if !strings.Contains(routeStr, "3478") || !strings.Contains(routeStr, "20071") || !strings.Contains(routeStr, "mcdn.bilivideo.cn") {
+		t.Fatalf("expected video P2P/PCDN reject rules when BlockVideoP2P=true: %s", routeStr)
+	}
+
+	// Validation failure cases.
+	badCases := []struct {
+		name   string
+		mutate func(*contract.SystemSettings)
+	}{
+		{"mtu too small", func(s *contract.SystemSettings) { s.TunMTU = 1200 }},
+		{"mtu too large", func(s *contract.SystemSettings) { s.TunMTU = 1600 }},
+		{"bad stack", func(s *contract.SystemSettings) { s.TunStack = "tun2socks" }},
+		{"bad cidr", func(s *contract.SystemSettings) { s.TunExcludeCIDRs = []string{"not-a-cidr"} }},
+		{"negative sniff", func(s *contract.SystemSettings) { s.SniffTimeoutMs = -10 }},
+		{"sniff too large", func(s *contract.SystemSettings) { s.SniffTimeoutMs = 5000 }},
+		{"bad cn dns", func(s *contract.SystemSettings) { s.CnDNSServer = "ftp://223.5.5.5" }},
+		{"bad proxy dns", func(s *contract.SystemSettings) { s.ProxyDNSServer = "1.1.1.1/dns-query" }},
+	}
+	for _, tc := range badCases {
+		s := contract.DefaultSystemSettings()
+		tc.mutate(&s)
+		if _, err := ValidateAndNormalizeSettings(s); err == nil {
+			t.Fatalf("expected validation error for case %q, got nil", tc.name)
+		}
+	}
+}
+
+func TestGeneratedTuningConfigsPassSingBoxCheck(t *testing.T) {
+	binCandidates := []string{
+		FindSingBoxBinary(),
+		filepath.Join("..", "..", "dist", "SingTail-windows-amd64-portable-latest", "bin", "sing-box.exe"),
+		filepath.Join("..", "..", "dist", "SingTail-windows-amd64-portable", "bin", "sing-box.exe"),
+	}
+	binPath := ""
+	for _, c := range binCandidates {
+		if c != "" {
+			if st, err := os.Stat(c); err == nil && !st.IsDir() {
+				binPath = c
+				break
+			}
+		}
+	}
+	if binPath == "" {
+		t.Skip("sing-box binary not present in test environment")
+	}
+
+	rulesDir := filepath.Join("..", "..", "dist", "SingTail-windows-amd64-portable", "rules")
+	if absDir, err := filepath.Abs(rulesDir); err == nil {
+		rulesDir = absDir
+	}
+	if st, err := os.Stat(rulesDir); err != nil || !st.IsDir() {
+		rulesDir = ""
+	}
+
+	orgs := []contract.Organization{
+		{ID: "org-check", Name: "Check Org", StateDir: filepath.ToSlash(filepath.Join(t.TempDir(), "ts-state-check"))},
+	}
+	nodes := []contract.ExitNode{
+		{ID: "ts-1", OrgID: "org-check", TailscaleIP: "100.64.0.10", PublicIP: "43.153.149.111", Online: true, Healthy: true},
+	}
+	rules := []contract.Rule{
+		{ID: "r-1", Type: contract.RuleProcessName, Payload: "YuanShen.exe", Action: contract.ActionDirect, Enabled: true},
+		{ID: "r-2", Type: contract.RuleDomainSuffix, Payload: "openai.com", Action: contract.ActionExit, Enabled: true},
+		{ID: "r-3", Type: contract.RuleSet, Payload: "geosite-cn, geoip-cn", Action: contract.ActionDirect, Enabled: true},
+		{ID: "r-final", Type: contract.RuleFinal, Payload: "默认兜底", Action: contract.ActionExit, Enabled: true},
+	}
+	providers := []contract.RuleProvider{
+		{Tag: "geoip-cn", URL: "https://example.com/geoip-cn.srs"},
+		{Tag: "geosite-cn", URL: "https://example.com/geosite-cn.srs"},
+		{Tag: "geosite-geolocation-!cn", URL: "https://example.com/geolocation-not-cn.srs"},
+	}
+
+	profiles := []struct {
+		name     string
+		settings contract.SystemSettings
+	}{
+		{
+			name:     "default-weak-network",
+			settings: contract.DefaultSystemSettings(),
+		},
+		{
+			name: "doh-pub-zero-sniff-no-process-block-p2p",
+			settings: func() contract.SystemSettings {
+				s := contract.DefaultSystemSettings()
+				s.TunMTU = 1500
+				s.TunStack = "system"
+				s.TunExcludeCIDRs = []string{"192.168.50.0/24"}
+				s.SniffTimeoutMs = 0
+				s.FindProcess = false
+				s.CnDNSServer = "https://doh.pub/dns-query"
+				s.ProxyDNSServer = "https://8.8.8.8/dns-query"
+				s.BlockVideoP2P = true
+				return s
+			}(),
+		},
+		{
+			name: "gvisor-udp-dns-domain-proxy-dns",
+			settings: func() contract.SystemSettings {
+				s := contract.DefaultSystemSettings()
+				s.TunMTU = 1280
+				s.TunExcludePrivate = false
+				s.TunStack = "gvisor"
+				s.SniffTimeoutMs = 300
+				s.CnDNSServer = "119.29.29.29"
+				s.ProxyDNSServer = "https://dns.google/dns-query"
+				return s
+			}(),
+		},
+	}
+
+	for _, p := range profiles {
+		t.Run(p.name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			raw, err := GenerateSingBoxConfigWithOptions(orgs, nodes, "ts-1", contract.ModeRule, rules, providers, p.settings, ConfigOptions{
+				DataDir:  dataDir,
+				RulesDir: rulesDir,
+			})
+			if err != nil {
+				t.Fatalf("GenerateSingBoxConfigWithOptions(%s) failed: %v", p.name, err)
+			}
+			cfgPath := filepath.Join(dataDir, "sing-box-check.json")
+			if err := os.WriteFile(cfgPath, raw, 0o600); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+			out, err := exec.Command(binPath, "check", "-D", dataDir, "-c", cfgPath).CombinedOutput()
+			if err != nil {
+				t.Fatalf("sing-box check failed for %s: %v\noutput:\n%s\nconfig:\n%s", p.name, err, string(out), string(raw))
+			}
+		})
 	}
 }
 

@@ -23,7 +23,6 @@ const (
 	DefaultMixedPort    = 17899
 	DefaultMixedProxy   = "127.0.0.1:17899"
 	defaultTunInterface = "singtail"
-	defaultTunMTU       = 1280
 	defaultTunCIDR      = "172.19.0.5/30"
 	tailscaleCGNATCIDR  = "100.64.0.0/10"
 	DefaultClashAPIAddr = "127.0.0.1:19090"
@@ -113,6 +112,11 @@ func GenerateSingBoxConfigWithOptions(
 	settings contract.SystemSettings,
 	opts ConfigOptions,
 ) ([]byte, error) {
+	normalizedSettings, err := ValidateAndNormalizeSettings(settings)
+	if err != nil {
+		return nil, err
+	}
+
 	targetGOOS := strings.TrimSpace(opts.TargetGOOS)
 	if targetGOOS == "" {
 		targetGOOS = runtime.GOOS
@@ -145,23 +149,28 @@ func GenerateSingBoxConfigWithOptions(
 		},
 	}
 
-	if settings.FallbackProxyEnabled {
-		proxyOutbound, err := buildFallbackProxyOutbound(settings.FallbackProxyAddr)
+	if normalizedSettings.FallbackProxyEnabled {
+		proxyOutbound, err := buildFallbackProxyOutbound(normalizedSettings.FallbackProxyAddr)
 		if err != nil {
 			return nil, err
 		}
 		outbounds = append(outbounds, proxyOutbound)
 	}
 
+	excludeAddrs, err := buildTunExcludeAddresses(normalizedSettings)
+	if err != nil {
+		return nil, err
+	}
+
 	tunInbound := map[string]any{
 		"type":                  "tun",
 		"tag":                   "tun-in",
 		"address":               []string{defaultTunCIDR},
-		"mtu":                   defaultTunMTU,
+		"mtu":                   normalizedSettings.TunMTU,
 		"auto_route":            true,
 		"strict_route":          false,
-		"stack":                 "mixed",
-		"route_exclude_address": []string{tailscaleCGNATCIDR},
+		"stack":                 normalizedSettings.TunStack,
+		"route_exclude_address": excludeAddrs,
 	}
 	if targetGOOS != "darwin" {
 		tunInbound["interface_name"] = defaultTunInterface
@@ -179,61 +188,12 @@ func GenerateSingBoxConfigWithOptions(
 
 	ruleSets, availableRuleSets := buildRuleSets(providers, strings.TrimSpace(opts.RulesDir))
 
-	dnsFinal := dnsProxyTag
-	if mode == contract.ModeDirect {
-		dnsFinal = dnsCNTag
-	}
-	dnsRules := []map[string]any{
-		{
-			"clash_mode": "Direct",
-			"server":     dnsCNTag,
-		},
-		{
-			"clash_mode": "Global",
-			"server":     dnsProxyTag,
-		},
-		{
-			"domain_suffix": []string{"tailscale.com", "tailscale.io"},
-			"server":        dnsCNTag,
-		},
-	}
-	if availableRuleSets == nil || availableRuleSets["geosite-cn"] {
-		if hasRuleSetTag(ruleSets, "geosite-cn") {
-			dnsRules = append(dnsRules, map[string]any{
-				"rule_set": []string{"geosite-cn"},
-				"server":   dnsCNTag,
-			})
-		}
-	}
-	if availableRuleSets == nil || availableRuleSets["geosite-geolocation-!cn"] {
-		if hasRuleSetTag(ruleSets, "geosite-geolocation-!cn") {
-			dnsRules = append(dnsRules, map[string]any{
-				"rule_set": []string{"geosite-geolocation-!cn"},
-				"server":   dnsProxyTag,
-			})
-		}
+	dnsCfg, err := buildDNSConfig(mode, rules, ruleSets, availableRuleSets, normalizedSettings)
+	if err != nil {
+		return nil, err
 	}
 
-	dnsCfg := singBoxDNS{
-		Servers: []map[string]any{
-			{
-				"tag":    dnsCNTag,
-				"type":   "udp",
-				"server": "223.5.5.5",
-			},
-			{
-				"tag":    dnsProxyTag,
-				"type":   "https",
-				"server": "1.1.1.1",
-				"detour": defaultExitTag,
-			},
-		},
-		Rules:    dnsRules,
-		Final:    dnsFinal,
-		Strategy: "ipv4_only",
-	}
-
-	routeRules, finalOutbound := buildRouteRules(mode, nodes, rules, ruleSets, settings.FallbackProxyEnabled, availableRuleSets)
+	routeRules, finalOutbound := buildRouteRules(mode, nodes, rules, ruleSets, normalizedSettings, availableRuleSets)
 
 	logCfg := singBoxLog{
 		Level:     "warn",
@@ -260,7 +220,7 @@ func GenerateSingBoxConfigWithOptions(
 			Rules:                 routeRules,
 			RuleSet:               ruleSets,
 			Final:                 finalOutbound,
-			FindProcess:           true,
+			FindProcess:           normalizedSettings.FindProcess,
 			AutoDetectInterface:   true,
 			DefaultDomainResolver: dnsCNTag,
 		},
@@ -541,41 +501,13 @@ func buildRouteRules(
 	nodes []contract.ExitNode,
 	rules []contract.Rule,
 	ruleSets []map[string]any,
-	fallbackEnabled bool,
+	settings contract.SystemSettings,
 	availableRuleSets map[string]bool,
 ) ([]map[string]any, string) {
 	routeRules := []map[string]any{
 		{
-			"action":  "sniff",
-			"timeout": "500ms",
-		},
-		{
-			"protocol": "dns",
-			"action":   "hijack-dns",
-		},
-		{
-			"clash_mode": "Direct",
-			"outbound":   directTag,
-		},
-		{
-			"clash_mode": "Global",
-			"outbound":   defaultExitTag,
-		},
-		{
-			"process_name": []string{
-				"tailscaled.exe",
-				"tailscale-ipn.exe",
-				"tailscale.exe",
-				"verge-mihomo.exe",
-				"clash-verge.exe",
-				"Tailscale",
-				"IPNExtension",
-				"tailscaled",
-				"verge-mihomo",
-				"clash-verge",
-				"mihomo",
-			},
-			"outbound": directTag,
+			"port":   53,
+			"action": "hijack-dns",
 		},
 		{
 			"ip_is_private": true,
@@ -594,6 +526,67 @@ func buildRouteRules(
 		})
 	}
 
+	routeRules = append(routeRules, map[string]any{
+		"clash_mode": "Direct",
+		"outbound":   directTag,
+	})
+
+	if settings.FindProcess {
+		routeRules = append(routeRules, map[string]any{
+			"process_name": []string{
+				"tailscaled.exe",
+				"tailscale-ipn.exe",
+				"tailscale.exe",
+				"verge-mihomo.exe",
+				"clash-verge.exe",
+				"Tailscale",
+				"IPNExtension",
+				"tailscaled",
+				"verge-mihomo",
+				"clash-verge",
+				"mihomo",
+			},
+			"outbound": directTag,
+		})
+	}
+
+	if settings.SniffTimeoutMs > 0 {
+		routeRules = append(routeRules,
+			map[string]any{
+				"action":  "sniff",
+				"timeout": fmt.Sprintf("%dms", settings.SniffTimeoutMs),
+			},
+			map[string]any{
+				"protocol": "dns",
+				"action":   "hijack-dns",
+			},
+		)
+	}
+
+	routeRules = append(routeRules, map[string]any{
+		"domain_suffix": []string{"tailscale.com", "tailscale.io"},
+		"outbound":      directTag,
+	})
+
+	if settings.BlockVideoP2P {
+		routeRules = append(routeRules,
+			map[string]any{
+				"network": "udp",
+				"port":    videoP2PUDPPorts,
+				"action":  "reject",
+			},
+			map[string]any{
+				"domain_suffix": videoPCDNDomainSuffixes,
+				"action":        "reject",
+			},
+		)
+	}
+
+	routeRules = append(routeRules, map[string]any{
+		"clash_mode": "Global",
+		"outbound":   defaultExitTag,
+	})
+
 	switch mode {
 	case contract.ModeDirect:
 		return routeRules, directTag
@@ -601,6 +594,7 @@ func buildRouteRules(
 		return routeRules, defaultExitTag
 	}
 
+	fallbackEnabled := settings.FallbackProxyEnabled
 	finalOutbound := defaultExitTag
 	finalReject := false
 	for _, r := range rules {
@@ -614,6 +608,9 @@ func buildRouteRules(
 				finalReject = false
 				finalOutbound = target
 			}
+			continue
+		}
+		if r.Type == contract.RuleProcessName && !settings.FindProcess {
 			continue
 		}
 

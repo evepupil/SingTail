@@ -1131,10 +1131,55 @@ button:disabled {
   gap: 16px;
   padding: 11px 18px;
   border-bottom: 1px solid var(--border-hairline);
+  flex-wrap: wrap;
 }
 
 .settings-row:last-child {
   border-bottom: 0;
+}
+
+.settings-row-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+  font-weight: 500;
+  color: var(--text-primary);
+}
+
+.settings-row-control {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.settings-row-wide {
+  align-items: flex-start;
+}
+
+.settings-input-cidr {
+  width: 340px;
+  max-width: 100%;
+}
+
+.settings-input-dns {
+  width: 240px;
+  max-width: 100%;
+}
+
+.settings-input-num {
+  width: 78px;
+  text-align: right;
+}
+
+@media (max-width: 1080px) {
+  .settings-input-cidr,
+  .settings-input-dns {
+    width: 220px;
+  }
 }
 
 /* Empty State */

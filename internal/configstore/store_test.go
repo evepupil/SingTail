@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -32,6 +33,18 @@ func TestLoadOrDefaultWhenMissing(t *testing.T) {
 	}
 	if !got.Settings.AutoStartService || !got.Settings.AutoVerifyIP || got.Settings.AutoUpdateRulesDays != 14 {
 		t.Fatalf("unexpected system settings defaults: %+v", got.Settings)
+	}
+	if got.Settings.TunMTU != 1400 || !got.Settings.TunExcludePrivate || got.Settings.TunStack != "mixed" {
+		t.Fatalf("unexpected TUN tuning defaults: %+v", got.Settings)
+	}
+	if got.Settings.SniffTimeoutMs != 150 || !got.Settings.FindProcess || got.Settings.BlockVideoP2P {
+		t.Fatalf("unexpected sniff/process/p2p defaults: %+v", got.Settings)
+	}
+	if got.Settings.CnDNSServer != "https://223.5.5.5/dns-query" || got.Settings.ProxyDNSServer != "https://1.1.1.1/dns-query" {
+		t.Fatalf("unexpected DNS defaults: %+v", got.Settings)
+	}
+	if got.Settings.TunExcludeCIDRs == nil || len(got.Settings.TunExcludeCIDRs) != 0 {
+		t.Fatalf("expected non-nil empty TunExcludeCIDRs, got %#v", got.Settings.TunExcludeCIDRs)
 	}
 	if got.Orgs == nil || got.ExitNodes == nil || got.CustomRules == nil || got.Providers == nil {
 		t.Fatalf("expected non-nil empty slices in default state")
@@ -103,6 +116,15 @@ func TestSaveAndLoadAtomic(t *testing.T) {
 			FallbackProxyEnabled: true,
 			FallbackProxyAddr:    "127.0.0.1:7890",
 			AutoUpdateRulesDays:  7,
+			TunMTU:               1500,
+			TunExcludePrivate:    false,
+			TunExcludeCIDRs:      []string{"192.168.50.0/24"},
+			TunStack:             "system",
+			SniffTimeoutMs:       0,
+			FindProcess:          false,
+			CnDNSServer:          "https://doh.pub/dns-query",
+			ProxyDNSServer:       "https://8.8.8.8/dns-query",
+			BlockVideoP2P:        true,
 		},
 	}
 
@@ -133,8 +155,43 @@ func TestSaveAndLoadAtomic(t *testing.T) {
 	if len(got.Providers) != 1 || got.Providers[0].Tag != "geosite-cn" {
 		t.Fatalf("providers mismatch: got %+v", got.Providers)
 	}
-	if got.Settings != want.Settings {
+	if !reflect.DeepEqual(got.Settings, want.Settings) {
 		t.Fatalf("settings mismatch: got %+v, want %+v", got.Settings, want.Settings)
+	}
+}
+
+func TestLoadLegacyStateFillsNetworkTuningDefaults(t *testing.T) {
+	stPath := filepath.Join(t.TempDir(), "legacy-state.json")
+	legacyJSON := `{
+		"tunEnabled": false,
+		"routingMode": "rule",
+		"settings": {
+			"autoStartService": false,
+			"autoVerifyIp": true,
+			"fallbackProxyEnabled": false,
+			"fallbackProxyAddr": "127.0.0.1:7897",
+			"autoUpdateRulesDays": 14
+		}
+	}`
+	if err := os.WriteFile(stPath, []byte(legacyJSON), 0o600); err != nil {
+		t.Fatalf("write legacy state: %v", err)
+	}
+
+	got, err := configstore.New(stPath).LoadOrDefault()
+	if err != nil {
+		t.Fatalf("LoadOrDefault legacy failed: %v", err)
+	}
+	if got.Settings.AutoStartService {
+		t.Fatalf("expected legacy AutoStartService=false preserved")
+	}
+	if got.Settings.TunMTU != 1400 || !got.Settings.TunExcludePrivate || got.Settings.TunStack != "mixed" {
+		t.Fatalf("expected legacy upgrade TUN defaults, got %+v", got.Settings)
+	}
+	if got.Settings.SniffTimeoutMs != 150 || !got.Settings.FindProcess || got.Settings.BlockVideoP2P {
+		t.Fatalf("expected legacy upgrade sniff/process/p2p defaults, got %+v", got.Settings)
+	}
+	if got.Settings.CnDNSServer != "https://223.5.5.5/dns-query" || got.Settings.ProxyDNSServer != "https://1.1.1.1/dns-query" {
+		t.Fatalf("expected legacy upgrade DNS defaults, got %+v", got.Settings)
 	}
 }
 

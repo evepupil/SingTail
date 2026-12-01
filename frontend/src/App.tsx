@@ -81,6 +81,7 @@ export function App() {
   const [connPaused, setConnPaused] = useState(false);
   const [pinging, setPinging] = useState(false);
   const [refreshingProviders, setRefreshingProviders] = useState(false);
+  const [savingSettings, setSavingSettings] = useState(false);
   const [tunActionPending, setTunActionPending] = useState<TunPendingAction>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
 
@@ -541,10 +542,23 @@ export function App() {
   );
 
   const handleUpdateSettings = useCallback(
-    (next: SystemSettings) => {
-      void runMutation(() => daemonClient.updateSettings(next));
+    async (next: SystemSettings): Promise<boolean> => {
+      if (savingSettings) {
+        return false;
+      }
+      setSavingSettings(true);
+      try {
+        const toastMsg = snapshot?.tunEnabled ? "设置已保存并生效" : "设置已保存";
+        const data = await runMutation(
+          () => daemonClient.updateSettings(next),
+          toastMsg,
+        );
+        return data !== null;
+      } finally {
+        setSavingSettings(false);
+      }
     },
-    [runMutation],
+    [savingSettings, snapshot?.tunEnabled, runMutation],
   );
 
   const handleFetchExport = useCallback((): Promise<SanitizedExport> => {
@@ -955,13 +969,16 @@ export function App() {
               <SettingsView
                 orgs={snapshot.orgs}
                 exitNodes={snapshot.exitNodes}
+                rules={snapshot.rules}
                 settings={snapshot.settings}
+                savingSettings={savingSettings}
                 coreAvailable={snapshot.coreAvailable}
                 coreVersion={snapshot.coreVersion}
                 onSyncOrg={handleSyncOrg}
                 onRemoveOrg={handleRemoveOrg}
                 onUpdateSettings={handleUpdateSettings}
                 onOpenModal={setActiveModal}
+                onToast={showToast}
               />
             )}
           </main>

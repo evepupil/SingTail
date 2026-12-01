@@ -150,6 +150,11 @@ func NewServerWithOptions(opts Options) (*Server, error) {
 	coreAvailable, coreVersion, _ := engine.CoreStatus()
 	rt := engine.NewRuntime(opts.ClashAPIAddr)
 
+	initialSettings := persisted.Settings.Clone()
+	if normalized, normErr := engine.ValidateAndNormalizeSettings(initialSettings); normErr == nil {
+		initialSettings = normalized
+	}
+
 	s := &Server{
 		dataDir:          dataDir,
 		staticFS:         opts.StaticFS,
@@ -164,7 +169,7 @@ func NewServerWithOptions(opts Options) (*Server, error) {
 		ctrl:             ctrl,
 		rt:               rt,
 		clashSampler:     engine.NewClashSampler(),
-		settings:         persisted.Settings,
+		settings:         initialSettings,
 		httpClient:       &http.Client{Timeout: 10 * time.Second},
 		stopCh:           make(chan struct{}),
 	}
@@ -969,14 +974,16 @@ func (s *Server) handleSyncOrg(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
-	var next contract.SystemSettings
+	prev := s.getSettings()
+	next := prev.Clone()
 	if err := decodeJSON(r, &next); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	if next.AutoUpdateRulesDays < 0 {
-		writeJSONError(w, http.StatusBadRequest, "规则更新周期不能为负数")
+	normalized, err := engine.ValidateAndNormalizeSettings(next)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
@@ -988,33 +995,69 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		mode,
 		s.rules.ListRules(),
 		s.rules.ListProviders(),
-		next,
+		normalized,
 		engine.ConfigOptions{RulesDir: filepath.Join(s.dataDir, "rules")},
 	); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
-	s.mu.Lock()
-	s.settings = next
-	s.mu.Unlock()
-
-	if s.shouldManageSingBox() && (syswin.IsWindowsService() || syswin.IsElevated()) {
-		if err := syswin.SetServiceAutoStart(next.AutoStartService); err != nil {
+	if s.shouldManageSingBox() && prev.AutoStartService != normalized.AutoStartService && (syswin.IsWindowsService() || syswin.IsElevated()) {
+		if err := syswin.SetServiceAutoStart(normalized.AutoStartService); err != nil {
 			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("同步系统服务自启状态失败: %v", err))
 			return
 		}
 	}
 
-	if err := s.reloadRuntimeIfRunning(r.Context()); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
+	s.mu.Lock()
+	s.settings = normalized.Clone()
+	s.mu.Unlock()
+
+	if settingsRequireRuntimeReload(prev, normalized) {
+		reloadCtx, cancel := context.WithTimeout(context.Background(), runtimeStartTimout)
+		reloadErr := s.reloadRuntimeIfRunning(reloadCtx)
+		cancel()
+		if reloadErr != nil {
+			s.mu.Lock()
+			s.settings = prev.Clone()
+			s.mu.Unlock()
+			rollbackCtx, rbCancel := context.WithTimeout(context.Background(), runtimeStartTimout)
+			_ = s.reloadRuntimeIfRunning(rollbackCtx)
+			rbCancel()
+			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("应用新网络设置失败，已恢复原配置: %v", reloadErr))
+			return
+		}
 	}
+
 	if err := s.saveState(); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	s.writeSnapshot(w, contract.PeriodLive)
+}
+
+func settingsRequireRuntimeReload(prev, next contract.SystemSettings) bool {
+	if prev.FallbackProxyEnabled != next.FallbackProxyEnabled ||
+		prev.FallbackProxyAddr != next.FallbackProxyAddr ||
+		prev.TunMTU != next.TunMTU ||
+		prev.TunExcludePrivate != next.TunExcludePrivate ||
+		prev.TunStack != next.TunStack ||
+		prev.SniffTimeoutMs != next.SniffTimeoutMs ||
+		prev.FindProcess != next.FindProcess ||
+		prev.CnDNSServer != next.CnDNSServer ||
+		prev.ProxyDNSServer != next.ProxyDNSServer ||
+		prev.BlockVideoP2P != next.BlockVideoP2P {
+		return true
+	}
+	if len(prev.TunExcludeCIDRs) != len(next.TunExcludeCIDRs) {
+		return true
+	}
+	for i := range prev.TunExcludeCIDRs {
+		if prev.TunExcludeCIDRs[i] != next.TunExcludeCIDRs[i] {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) handleExportConfig(w http.ResponseWriter, _ *http.Request) {
@@ -1108,9 +1151,20 @@ func (s *Server) reloadRuntimeIfRunning(ctx context.Context) error {
 	if !s.shouldManageSingBox() {
 		return nil
 	}
+	s.tunMu.Lock()
+	defer s.tunMu.Unlock()
+
 	tunEnabled, _, _, _, _ := s.ctrl.State()
 	if !tunEnabled {
 		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, runtimeStartTimout)
+		defer cancel()
 	}
 	return s.applySingBoxRuntime(ctx)
 }
@@ -1184,7 +1238,7 @@ func (s *Server) buildSnapshot(period contract.TrafficPeriodKey) (contract.Dashb
 func (s *Server) getSettings() contract.SystemSettings {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.settings
+	return s.settings.Clone()
 }
 
 func (s *Server) saveState() error {

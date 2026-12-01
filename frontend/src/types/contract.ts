@@ -11,6 +11,7 @@ export type RuleType =
   | "FINAL";
 export type TrafficPeriodKey = "live" | "day" | "week" | "month30" | "monthly";
 export type BreakdownTab = "node" | "org";
+export type TunStack = "mixed" | "system" | "gvisor";
 
 export interface Organization {
   id: string;
@@ -122,6 +123,15 @@ export interface SystemSettings {
   fallbackProxyEnabled: boolean;
   fallbackProxyAddr: string;
   autoUpdateRulesDays: number;
+  tunMtu: number;
+  tunExcludePrivate: boolean;
+  tunExcludeCidrs: string[];
+  tunStack: TunStack;
+  sniffTimeoutMs: number;
+  findProcess: boolean;
+  cnDnsServer: string;
+  proxyDnsServer: string;
+  blockVideoP2p: boolean;
 }
 
 export interface DashboardSnapshot {

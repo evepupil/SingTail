@@ -153,13 +153,54 @@ type BannerNotice struct {
 	Text string `json:"text"`
 }
 
-// SystemSettings stores user-configurable daemon and proxy forwarding preferences.
+// SystemSettings stores user-configurable daemon, TUN, DNS, sniffing, and proxy forwarding preferences.
 type SystemSettings struct {
-	AutoStartService     bool   `json:"autoStartService"`
-	AutoVerifyIP         bool   `json:"autoVerifyIp"`
-	FallbackProxyEnabled bool   `json:"fallbackProxyEnabled"`
-	FallbackProxyAddr    string `json:"fallbackProxyAddr"`
-	AutoUpdateRulesDays  int    `json:"autoUpdateRulesDays"`
+	AutoStartService     bool     `json:"autoStartService"`
+	AutoVerifyIP         bool     `json:"autoVerifyIp"`
+	FallbackProxyEnabled bool     `json:"fallbackProxyEnabled"`
+	FallbackProxyAddr    string   `json:"fallbackProxyAddr"`
+	AutoUpdateRulesDays  int      `json:"autoUpdateRulesDays"`
+	TunMTU               int      `json:"tunMtu"`
+	TunExcludePrivate    bool     `json:"tunExcludePrivate"`
+	TunExcludeCIDRs      []string `json:"tunExcludeCidrs"`
+	TunStack             string   `json:"tunStack"`
+	SniffTimeoutMs       int      `json:"sniffTimeoutMs"`
+	FindProcess          bool     `json:"findProcess"`
+	CnDNSServer          string   `json:"cnDnsServer"`
+	ProxyDNSServer       string   `json:"proxyDnsServer"`
+	BlockVideoP2P        bool     `json:"blockVideoP2p"`
+}
+
+// DefaultSystemSettings returns the recommended baseline SystemSettings optimized for weak networks and nested routers.
+func DefaultSystemSettings() SystemSettings {
+	return SystemSettings{
+		AutoStartService:     true,
+		AutoVerifyIP:         true,
+		FallbackProxyEnabled: false,
+		FallbackProxyAddr:    "127.0.0.1:7897",
+		AutoUpdateRulesDays:  14,
+		TunMTU:               1400,
+		TunExcludePrivate:    true,
+		TunExcludeCIDRs:      []string{},
+		TunStack:             "mixed",
+		SniffTimeoutMs:       150,
+		FindProcess:          true,
+		CnDNSServer:          "https://223.5.5.5/dns-query",
+		ProxyDNSServer:       "https://1.1.1.1/dns-query",
+		BlockVideoP2P:        false,
+	}
+}
+
+// Clone returns a deep copy of SystemSettings with an independent TunExcludeCIDRs slice.
+func (s SystemSettings) Clone() SystemSettings {
+	if s.TunExcludeCIDRs == nil {
+		s.TunExcludeCIDRs = []string{}
+		return s
+	}
+	cp := make([]string, len(s.TunExcludeCIDRs))
+	copy(cp, s.TunExcludeCIDRs)
+	s.TunExcludeCIDRs = cp
+	return s
 }
 
 // DashboardSnapshot returns the full reactive state required by the desktop UI.

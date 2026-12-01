@@ -46,13 +46,7 @@ func defaultState() PersistedState {
 		ExitNodes:   make([]contract.ExitNode, 0),
 		CustomRules: make([]contract.Rule, 0),
 		Providers:   make([]contract.RuleProvider, 0),
-		Settings: contract.SystemSettings{
-			AutoStartService:     true,
-			AutoVerifyIP:         true,
-			FallbackProxyEnabled: false,
-			FallbackProxyAddr:    "127.0.0.1:7897",
-			AutoUpdateRulesDays:  14,
-		},
+		Settings:    contract.DefaultSystemSettings(),
 	}
 }
 
@@ -69,6 +63,23 @@ func normalizeSlices(st *PersistedState) {
 	if st.Providers == nil {
 		st.Providers = make([]contract.RuleProvider, 0)
 	}
+	defaults := contract.DefaultSystemSettings()
+	if st.Settings.TunMTU == 0 {
+		st.Settings.TunMTU = defaults.TunMTU
+	}
+	if strings.TrimSpace(st.Settings.TunStack) == "" {
+		st.Settings.TunStack = defaults.TunStack
+	}
+	if st.Settings.SniffTimeoutMs < 0 {
+		st.Settings.SniffTimeoutMs = 0
+	}
+	if strings.TrimSpace(st.Settings.CnDNSServer) == "" {
+		st.Settings.CnDNSServer = defaults.CnDNSServer
+	}
+	if strings.TrimSpace(st.Settings.ProxyDNSServer) == "" {
+		st.Settings.ProxyDNSServer = defaults.ProxyDNSServer
+	}
+	st.Settings = st.Settings.Clone()
 }
 
 // LoadOrDefault reads the persisted state from disk, or returns default settings if the file does not exist.
@@ -158,6 +169,6 @@ func BuildSanitizedExport(rules []contract.Rule, providers []contract.RuleProvid
 		ExportedAt:  now.UTC().Format(time.RFC3339),
 		CustomRules: customRules,
 		Providers:   sanitizedProviders,
-		Settings:    settings,
+		Settings:    settings.Clone(),
 	}
 }

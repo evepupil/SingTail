@@ -556,3 +556,57 @@ func TestFormatTunStartErrorAndOfflineBanner(t *testing.T) {
 		t.Fatalf("expected 409 while tun toggle already in flight, got %d", conflictRec.Code)
 	}
 }
+
+func TestDaemonUpdateNetworkTuningSettingsAndValidation(t *testing.T) {
+	dataDir := t.TempDir()
+	srv, err := NewServer(dataDir, nil, false)
+	if err != nil {
+		t.Fatalf("NewServer failed: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	initial := decodeSnapshot(t, doReq(t, srv, http.MethodGet, "/api/snapshot", nil))
+	if initial.Settings.TunMTU != 1400 || !initial.Settings.TunExcludePrivate || initial.Settings.SniffTimeoutMs != 150 {
+		t.Fatalf("unexpected initial tuning settings: %+v", initial.Settings)
+	}
+
+	// Invalid MTU and CIDR return 400 without mutating stored settings.
+	badMTU := initial.Settings.Clone()
+	badMTU.TunMTU = 1100
+	if rec := doReq(t, srv, http.MethodPut, "/api/settings", badMTU); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid MTU, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	badCIDR := initial.Settings.Clone()
+	badCIDR.TunExcludeCIDRs = []string{"bad-subnet"}
+	if rec := doReq(t, srv, http.MethodPut, "/api/settings", badCIDR); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid CIDR, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Valid update persists to state.json and appears in sanitized export.
+	updated := initial.Settings.Clone()
+	updated.TunMTU = 1480
+	updated.TunStack = "gvisor"
+	updated.TunExcludeCIDRs = []string{"192.168.88.0/24"}
+	updated.SniffTimeoutMs = 0
+	updated.FindProcess = false
+	updated.CnDNSServer = "https://doh.pub/dns-query"
+	updated.ProxyDNSServer = "https://8.8.8.8/dns-query"
+	updated.BlockVideoP2P = true
+
+	after := decodeSnapshot(t, doReq(t, srv, http.MethodPut, "/api/settings", updated))
+	if after.Settings.TunMTU != 1480 || after.Settings.TunStack != "gvisor" || after.Settings.SniffTimeoutMs != 0 || after.Settings.FindProcess || !after.Settings.BlockVideoP2P {
+		t.Fatalf("updated settings not reflected in snapshot: %+v", after.Settings)
+	}
+	if len(after.Settings.TunExcludeCIDRs) != 1 || after.Settings.TunExcludeCIDRs[0] != "192.168.88.0/24" {
+		t.Fatalf("updated custom CIDRs not reflected: %+v", after.Settings.TunExcludeCIDRs)
+	}
+
+	// Partial JSON update preserves untouched tuning fields.
+	partial := decodeSnapshot(t, doReq(t, srv, http.MethodPut, "/api/settings", map[string]any{
+		"autoVerifyIp": false,
+	}))
+	if partial.Settings.AutoVerifyIP || partial.Settings.TunMTU != 1480 || !partial.Settings.BlockVideoP2P {
+		t.Fatalf("partial settings update clobbered existing fields: %+v", partial.Settings)
+	}
+}
