@@ -31,7 +31,7 @@ import (
 
 const (
 	// DaemonBuildTag identifies the active daemon feature generation for desktop mismatch detection.
-	DaemonBuildTag = "20261128-stats-priv-fix"
+	DaemonBuildTag = "20261202-tun-net-tuning"
 
 	defaultDataDir     = "./data"
 	defaultMixedProxy  = engine.DefaultMixedProxy
