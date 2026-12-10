@@ -31,7 +31,7 @@ import (
 
 const (
 	// DaemonBuildTag identifies the active daemon feature generation for desktop mismatch detection.
-	DaemonBuildTag = "20261202-tun-net-tuning"
+	DaemonBuildTag = "20261210-mode-hot-switch-fix"
 
 	defaultDataDir     = "./data"
 	defaultMixedProxy  = engine.DefaultMixedProxy
@@ -434,11 +434,18 @@ func (s *Server) handleSetMode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	_, prevMode, _, _, _ := s.ctrl.State()
 	s.ctrl.SetMode(req.Mode)
 	if s.shouldManageSingBox() && s.rt != nil && s.rt.IsRunning() {
 		if err := s.rt.PatchMode(r.Context(), req.Mode); err != nil {
-			writeJSONError(w, http.StatusBadGateway, err.Error())
-			return
+			reloadCtx, cancel := context.WithTimeout(context.Background(), runtimeStartTimout)
+			reloadErr := s.reloadRuntimeIfRunning(reloadCtx)
+			cancel()
+			if reloadErr != nil {
+				s.ctrl.SetMode(prevMode)
+				writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("切换分流模式失败: %v", reloadErr))
+				return
+			}
 		}
 	}
 

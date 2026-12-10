@@ -587,15 +587,10 @@ func buildRouteRules(
 		"outbound":   defaultExitTag,
 	})
 
-	switch mode {
-	case contract.ModeDirect:
-		return routeRules, directTag
-	case contract.ModeGlobal:
-		return routeRules, defaultExitTag
-	}
-
+	// Always emit Rule-mode routing rules regardless of startup mode so hot-switching
+	// back from Global or Direct to Rule works immediately without stale mode-list gaps.
 	fallbackEnabled := settings.FallbackProxyEnabled
-	finalOutbound := defaultExitTag
+	ruleFinalOutbound := defaultExitTag
 	finalReject := false
 	for _, r := range rules {
 		if !r.Enabled {
@@ -606,7 +601,7 @@ func buildRouteRules(
 				finalReject = true
 			} else {
 				finalReject = false
-				finalOutbound = target
+				ruleFinalOutbound = target
 			}
 			continue
 		}
@@ -652,7 +647,7 @@ func buildRouteRules(
 		routeRules = append(routeRules, entry)
 	}
 
-	if !finalReject && finalOutbound == defaultExitTag && (availableRuleSets == nil || availableRuleSets["geosite-geolocation-!cn"]) && hasRuleSetTag(ruleSets, "geosite-geolocation-!cn") {
+	if !finalReject && ruleFinalOutbound == defaultExitTag && (availableRuleSets == nil || availableRuleSets["geosite-geolocation-!cn"]) && hasRuleSetTag(ruleSets, "geosite-geolocation-!cn") {
 		routeRules = append(routeRules, map[string]any{
 			"rule_set": []string{"geosite-geolocation-!cn"},
 			"outbound": defaultExitTag,
@@ -660,12 +655,31 @@ func buildRouteRules(
 	}
 
 	if finalReject {
+		if mode == contract.ModeRule {
+			routeRules = append(routeRules, map[string]any{
+				"action": "reject",
+			})
+		} else {
+			routeRules = append(routeRules, map[string]any{
+				"clash_mode": "Rule",
+				"action":     "reject",
+			})
+		}
+	} else {
 		routeRules = append(routeRules, map[string]any{
-			"action": "reject",
+			"clash_mode": "Rule",
+			"outbound":   ruleFinalOutbound,
 		})
 	}
 
-	return routeRules, finalOutbound
+	switch mode {
+	case contract.ModeDirect:
+		return routeRules, directTag
+	case contract.ModeGlobal:
+		return routeRules, defaultExitTag
+	default:
+		return routeRules, ruleFinalOutbound
+	}
 }
 
 func mapActionTarget(action contract.RuleAction, fallbackEnabled bool) (string, bool) {

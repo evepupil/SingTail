@@ -326,14 +326,27 @@ func TestGeneratedTuningConfigsPassSingBoxCheck(t *testing.T) {
 
 	profiles := []struct {
 		name     string
+		mode     contract.RoutingMode
 		settings contract.SystemSettings
 	}{
 		{
 			name:     "default-weak-network",
+			mode:     contract.ModeRule,
+			settings: contract.DefaultSystemSettings(),
+		},
+		{
+			name:     "global-startup-retains-rule-mode",
+			mode:     contract.ModeGlobal,
+			settings: contract.DefaultSystemSettings(),
+		},
+		{
+			name:     "direct-startup-retains-rule-mode",
+			mode:     contract.ModeDirect,
 			settings: contract.DefaultSystemSettings(),
 		},
 		{
 			name: "doh-pub-zero-sniff-no-process-block-p2p",
+			mode: contract.ModeRule,
 			settings: func() contract.SystemSettings {
 				s := contract.DefaultSystemSettings()
 				s.TunMTU = 1500
@@ -349,6 +362,7 @@ func TestGeneratedTuningConfigsPassSingBoxCheck(t *testing.T) {
 		},
 		{
 			name: "gvisor-udp-dns-domain-proxy-dns",
+			mode: contract.ModeRule,
 			settings: func() contract.SystemSettings {
 				s := contract.DefaultSystemSettings()
 				s.TunMTU = 1280
@@ -365,7 +379,7 @@ func TestGeneratedTuningConfigsPassSingBoxCheck(t *testing.T) {
 	for _, p := range profiles {
 		t.Run(p.name, func(t *testing.T) {
 			dataDir := t.TempDir()
-			raw, err := GenerateSingBoxConfigWithOptions(orgs, nodes, "ts-1", contract.ModeRule, rules, providers, p.settings, ConfigOptions{
+			raw, err := GenerateSingBoxConfigWithOptions(orgs, nodes, "ts-1", p.mode, rules, providers, p.settings, ConfigOptions{
 				DataDir:  dataDir,
 				RulesDir: rulesDir,
 			})
@@ -454,6 +468,52 @@ func TestGenerateSingBoxConfigModesAndDisabledFallback(t *testing.T) {
 	route := parsed["route"].(map[string]any)
 	if route["final"] != "direct" {
 		t.Fatalf("expected direct final in ModeDirect, got %v", route["final"])
+	}
+}
+
+func TestGlobalAndDirectStartupRetainRuleModeForHotSwitch(t *testing.T) {
+	orgs := []contract.Organization{{ID: "org-1", StateDir: "data/ts-state-org-1"}}
+	nodes := []contract.ExitNode{{ID: "ts-1", OrgID: "org-1", TailscaleIP: "100.64.0.10", Online: true}}
+	rules := []contract.Rule{
+		{ID: "r-proc", Type: contract.RuleProcessName, Payload: "YuanShen.exe", Action: contract.ActionDirect, Enabled: true},
+		{ID: "r-dom", Type: contract.RuleDomainSuffix, Payload: "openai.com", Action: contract.ActionExit, Enabled: true},
+		{ID: "r-set", Type: contract.RuleSet, Payload: "geosite-cn, geoip-cn", Action: contract.ActionDirect, Enabled: true},
+	}
+	providers := []contract.RuleProvider{
+		{Tag: "geoip-cn", URL: "https://example.com/geoip-cn.srs"},
+		{Tag: "geosite-cn", URL: "https://example.com/geosite-cn.srs"},
+		{Tag: "geosite-geolocation-!cn", URL: "https://example.com/geolocation-not-cn.srs"},
+	}
+
+	for _, mode := range []contract.RoutingMode{contract.ModeGlobal, contract.ModeDirect} {
+		t.Run(string(mode), func(t *testing.T) {
+			raw, err := GenerateSingBoxConfig(orgs, nodes, "ts-1", mode, rules, providers, contract.DefaultSystemSettings())
+			if err != nil {
+				t.Fatalf("GenerateSingBoxConfig(%s) failed: %v", mode, err)
+			}
+			var parsed map[string]any
+			if err := json.Unmarshal(raw, &parsed); err != nil {
+				t.Fatalf("invalid json: %v", err)
+			}
+
+			dns := parsed["dns"].(map[string]any)
+			dnsRaw, _ := json.Marshal(dns["rules"])
+			dnsStr := string(dnsRaw)
+			for _, needle := range []string{`"clash_mode":"Rule"`, `"clash_mode":"Global"`, `"clash_mode":"Direct"`, `"evaluate"`, `"match_response"`} {
+				if !strings.Contains(dnsStr, needle) {
+					t.Fatalf("mode %s DNS rules missing %s: %s", mode, needle, dnsStr)
+				}
+			}
+
+			route := parsed["route"].(map[string]any)
+			routeRaw, _ := json.Marshal(route["rules"])
+			routeStr := string(routeRaw)
+			for _, needle := range []string{`"clash_mode":"Rule"`, `"clash_mode":"Global"`, `"clash_mode":"Direct"`, `"YuanShen.exe"`, `"openai.com"`, `"geosite-cn"`, `"geosite-geolocation-!cn"`} {
+				if !strings.Contains(routeStr, needle) {
+					t.Fatalf("mode %s route rules missing %s: %s", mode, needle, routeStr)
+				}
+			}
+		})
 	}
 }
 

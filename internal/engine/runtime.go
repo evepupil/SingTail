@@ -399,7 +399,12 @@ func checkClashVersion(ctx context.Context, client *http.Client, versionURL stri
 	return resp.StatusCode >= 200 && resp.StatusCode < 300
 }
 
-// PatchMode updates the active Clash routing mode via PATCH /configs when sing-box is running.
+// ErrModeReloadRequired indicates the running sing-box instance did not apply the requested Clash mode
+// and needs a configuration reload.
+var ErrModeReloadRequired = errors.New("运行中内核未应用目标分流模式，需要重载配置")
+
+// PatchMode updates the active Clash routing mode via PATCH /configs when sing-box is running
+// and verifies via GET /configs that the running instance actually switched.
 func (r *Runtime) PatchMode(ctx context.Context, mode contract.RoutingMode) error {
 	if r == nil || !r.IsRunning() {
 		return nil
@@ -407,7 +412,28 @@ func (r *Runtime) PatchMode(ctx context.Context, mode contract.RoutingMode) erro
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return patchClashMode(ctx, buildClashBaseURL(r.ClashAPIAddr()), mode)
+	clashBaseURL := buildClashBaseURL(r.ClashAPIAddr())
+	if err := patchClashMode(ctx, clashBaseURL, mode); err != nil {
+		return err
+	}
+	return verifyClashMode(ctx, clashBaseURL, clashModeName(mode))
+}
+
+func verifyClashMode(ctx context.Context, clashBaseURL, expectedMode string) error {
+	reqCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+
+	var cfg struct {
+		Mode string `json:"mode"`
+	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	if !readClashProbeJSON(reqCtx, client, clashBaseURL+"/configs", &cfg) {
+		return fmt.Errorf("%w: 读取内核当前模式失败", ErrModeReloadRequired)
+	}
+	if !strings.EqualFold(strings.TrimSpace(cfg.Mode), strings.TrimSpace(expectedMode)) {
+		return fmt.Errorf("%w: 内核仍处于 %s 模式", ErrModeReloadRequired, cfg.Mode)
+	}
+	return nil
 }
 
 func patchClashMode(ctx context.Context, clashBaseURL string, mode contract.RoutingMode) error {

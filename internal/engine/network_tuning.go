@@ -362,7 +362,7 @@ func buildDNSConfig(
 
 	// For unlisted domains in Rule mode, probe via domestic DNS first and keep the answer when
 	// it resolves to a domestic or private IP, avoiding overseas DNS detours for obscure domestic CDNs.
-	if mode != contract.ModeDirect && isRuleSetUsable("geoip-cn", ruleSets, availableRuleSets) {
+	if isRuleSetUsable("geoip-cn", ruleSets, availableRuleSets) {
 		dnsRules = append(dnsRules,
 			map[string]any{
 				"action": "evaluate",
@@ -380,6 +380,12 @@ func buildDNSConfig(
 			},
 		)
 	}
+
+	// Ensure "Rule" is always registered in Clash mode-list even when starting in Global or Direct mode.
+	dnsRules = append(dnsRules, map[string]any{
+		"clash_mode": "Rule",
+		"server":     dnsProxyTag,
+	})
 
 	return singBoxDNS{
 		Servers:  servers,

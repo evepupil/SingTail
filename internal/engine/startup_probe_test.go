@@ -152,3 +152,32 @@ func TestClashModeAndSelectorSync(t *testing.T) {
 		t.Fatalf("unexpected Clash sync state: mode=%q proxy=%q", patchedMode, selectedProxy)
 	}
 }
+
+func TestVerifyClashModeDetectsSilentIgnore(t *testing.T) {
+	currentMode := "Global"
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPatch && r.URL.Path == "/configs":
+			// Simulate sing-box silently returning 204 when "Rule" is missing from mode-list.
+			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodGet && r.URL.Path == "/configs":
+			_, _ = w.Write([]byte(`{"mode":"` + currentMode + `"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer api.Close()
+
+	if err := patchClashMode(context.Background(), api.URL, "rule"); err != nil {
+		t.Fatalf("patchClashMode failed: %v", err)
+	}
+	err := verifyClashMode(context.Background(), api.URL, "Rule")
+	if !errors.Is(err, ErrModeReloadRequired) {
+		t.Fatalf("expected ErrModeReloadRequired when mode stayed %q, got %v", currentMode, err)
+	}
+
+	currentMode = "Rule"
+	if err := verifyClashMode(context.Background(), api.URL, "Rule"); err != nil {
+		t.Fatalf("expected verifyClashMode success after mode switched to Rule, got %v", err)
+	}
+}
