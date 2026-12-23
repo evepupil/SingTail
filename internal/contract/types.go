@@ -162,6 +162,7 @@ type SystemSettings struct {
 	AutoUpdateRulesDays  int      `json:"autoUpdateRulesDays"`
 	TunMTU               int      `json:"tunMtu"`
 	TunExcludePrivate    bool     `json:"tunExcludePrivate"`
+	TunExcludeCN         bool     `json:"tunExcludeCn"`
 	TunExcludeCIDRs      []string `json:"tunExcludeCidrs"`
 	TunStack             string   `json:"tunStack"`
 	SniffTimeoutMs       int      `json:"sniffTimeoutMs"`
@@ -181,6 +182,7 @@ func DefaultSystemSettings() SystemSettings {
 		AutoUpdateRulesDays:  14,
 		TunMTU:               1400,
 		TunExcludePrivate:    true,
+		TunExcludeCN:         true,
 		TunExcludeCIDRs:      []string{},
 		TunStack:             "mixed",
 		SniffTimeoutMs:       150,

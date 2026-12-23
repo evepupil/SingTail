@@ -356,6 +356,26 @@ export function SettingsView({
               />
             </div>
 
+            <div className="settings-row">
+              <div className="settings-row-label">
+                <span>国内 IP 绕过虚拟网卡</span>
+                <span className="tag-sharp font-mono-ui">
+                  geoip-cn · 规则模式生效
+                </span>
+              </div>
+              <SharpSwitch
+                checked={settings.tunExcludeCn}
+                disabled={savingSettings}
+                ariaLabel="国内 IP 绕过虚拟网卡"
+                testId="switch-tun-exclude-cn"
+                onToggle={() =>
+                  applyPatch({
+                    tunExcludeCn: !settings.tunExcludeCn,
+                  })
+                }
+              />
+            </div>
+
             <div className="settings-row settings-row-wide">
               <span className="settings-row-label">自定义绕过网段（CIDR）</span>
               <div className="settings-row-control">

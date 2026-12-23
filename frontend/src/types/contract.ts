@@ -125,6 +125,7 @@ export interface SystemSettings {
   autoUpdateRulesDays: number;
   tunMtu: number;
   tunExcludePrivate: boolean;
+  tunExcludeCn: boolean;
   tunExcludeCidrs: string[];
   tunStack: TunStack;
   sniffTimeoutMs: number;

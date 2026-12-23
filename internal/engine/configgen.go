@@ -162,6 +162,8 @@ func GenerateSingBoxConfigWithOptions(
 		return nil, err
 	}
 
+	ruleSets, availableRuleSets := buildRuleSets(providers, strings.TrimSpace(opts.RulesDir))
+
 	tunInbound := map[string]any{
 		"type":                  "tun",
 		"tag":                   "tun-in",
@@ -171,6 +173,9 @@ func GenerateSingBoxConfigWithOptions(
 		"strict_route":          false,
 		"stack":                 normalizedSettings.TunStack,
 		"route_exclude_address": excludeAddrs,
+	}
+	if normalizedSettings.TunExcludeCN && mode != contract.ModeGlobal && hasRuleSetTag(ruleSets, "geoip-cn") {
+		tunInbound["route_exclude_address_set"] = []string{"geoip-cn"}
 	}
 	if targetGOOS != "darwin" {
 		tunInbound["interface_name"] = defaultTunInterface
@@ -185,8 +190,6 @@ func GenerateSingBoxConfigWithOptions(
 			"listen_port": DefaultMixedPort,
 		},
 	}
-
-	ruleSets, availableRuleSets := buildRuleSets(providers, strings.TrimSpace(opts.RulesDir))
 
 	dnsCfg, err := buildDNSConfig(mode, rules, ruleSets, availableRuleSets, normalizedSettings)
 	if err != nil {

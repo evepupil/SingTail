@@ -184,7 +184,7 @@ func TestLoadLegacyStateFillsNetworkTuningDefaults(t *testing.T) {
 	if got.Settings.AutoStartService {
 		t.Fatalf("expected legacy AutoStartService=false preserved")
 	}
-	if got.Settings.TunMTU != 1400 || !got.Settings.TunExcludePrivate || got.Settings.TunStack != "mixed" {
+	if got.Settings.TunMTU != 1400 || !got.Settings.TunExcludePrivate || !got.Settings.TunExcludeCN || got.Settings.TunStack != "mixed" {
 		t.Fatalf("expected legacy upgrade TUN defaults, got %+v", got.Settings)
 	}
 	if got.Settings.SniffTimeoutMs != 150 || !got.Settings.FindProcess || got.Settings.BlockVideoP2P {

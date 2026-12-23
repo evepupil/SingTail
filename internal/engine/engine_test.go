@@ -256,6 +256,50 @@ func TestNetworkTuningSettingsAndValidation(t *testing.T) {
 		t.Fatalf("expected video P2P/PCDN reject rules when BlockVideoP2P=true: %s", routeStr)
 	}
 
+	// Verify route_exclude_address_set for TunExcludeCN across rule, direct, global, and disabled modes.
+	cnProviders := []contract.RuleProvider{
+		{Tag: "geoip-cn", URL: "https://example.com/geoip-cn.srs"},
+		{Tag: "geosite-cn", URL: "https://example.com/geosite-cn.srs"},
+	}
+	cnEnabledSettings := contract.DefaultSystemSettings()
+	for _, tc := range []struct {
+		name     string
+		mode     contract.RoutingMode
+		exclude  bool
+		wantAttr bool
+	}{
+		{name: "rule_enabled", mode: contract.ModeRule, exclude: true, wantAttr: true},
+		{name: "direct_enabled", mode: contract.ModeDirect, exclude: true, wantAttr: true},
+		{name: "global_enabled_must_not_exclude", mode: contract.ModeGlobal, exclude: true, wantAttr: false},
+		{name: "rule_disabled", mode: contract.ModeRule, exclude: false, wantAttr: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := cnEnabledSettings.Clone()
+			s.TunExcludeCN = tc.exclude
+			b, err := GenerateSingBoxConfig(orgs, nodes, "ts-1", tc.mode, rules, cnProviders, s)
+			if err != nil {
+				t.Fatalf("GenerateSingBoxConfig(%s) failed: %v", tc.name, err)
+			}
+			var doc map[string]any
+			if err := json.Unmarshal(b, &doc); err != nil {
+				t.Fatalf("unmarshal(%s): %v", tc.name, err)
+			}
+			tunIn := doc["inbounds"].([]any)[0].(map[string]any)
+			rawSets, exists := tunIn["route_exclude_address_set"]
+			if tc.wantAttr {
+				if !exists {
+					t.Fatalf("expected route_exclude_address_set in %s", tc.name)
+				}
+				sets := rawSets.([]any)
+				if len(sets) != 1 || sets[0] != "geoip-cn" {
+					t.Fatalf("unexpected route_exclude_address_set in %s: %+v", tc.name, sets)
+				}
+			} else if exists {
+				t.Fatalf("expected no route_exclude_address_set in %s, got %+v", tc.name, rawSets)
+			}
+		})
+	}
+
 	// Validation failure cases.
 	badCases := []struct {
 		name   string

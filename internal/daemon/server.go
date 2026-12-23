@@ -437,7 +437,17 @@ func (s *Server) handleSetMode(w http.ResponseWriter, r *http.Request) {
 	_, prevMode, _, _, _ := s.ctrl.State()
 	s.ctrl.SetMode(req.Mode)
 	if s.shouldManageSingBox() && s.rt != nil && s.rt.IsRunning() {
-		if err := s.rt.PatchMode(r.Context(), req.Mode); err != nil {
+		needsTunRouteReload := s.getSettings().TunExcludeCN && ((prevMode == contract.ModeGlobal) != (req.Mode == contract.ModeGlobal))
+		if needsTunRouteReload {
+			reloadCtx, cancel := context.WithTimeout(context.Background(), runtimeStartTimout)
+			reloadErr := s.reloadRuntimeIfRunning(reloadCtx)
+			cancel()
+			if reloadErr != nil {
+				s.ctrl.SetMode(prevMode)
+				writeJSONError(w, http.StatusBadGateway, fmt.Sprintf("切换分流模式失败: %v", reloadErr))
+				return
+			}
+		} else if err := s.rt.PatchMode(r.Context(), req.Mode); err != nil {
 			reloadCtx, cancel := context.WithTimeout(context.Background(), runtimeStartTimout)
 			reloadErr := s.reloadRuntimeIfRunning(reloadCtx)
 			cancel()
@@ -1048,6 +1058,7 @@ func settingsRequireRuntimeReload(prev, next contract.SystemSettings) bool {
 		prev.FallbackProxyAddr != next.FallbackProxyAddr ||
 		prev.TunMTU != next.TunMTU ||
 		prev.TunExcludePrivate != next.TunExcludePrivate ||
+		prev.TunExcludeCN != next.TunExcludeCN ||
 		prev.TunStack != next.TunStack ||
 		prev.SniffTimeoutMs != next.SniffTimeoutMs ||
 		prev.FindProcess != next.FindProcess ||
