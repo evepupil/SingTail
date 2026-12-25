@@ -1,5 +1,6 @@
 import type {
   ExitNode,
+  ExitTransportMode,
   LiveConnection,
   Rule,
   RuleAction,
@@ -130,6 +131,39 @@ export function getExitIpDisplay(exitNode: ExitNode | undefined): {
     badgeText: "已连通",
     badgeClass: "tag-sharp tag-green",
   };
+}
+
+export function getExitRelayDisplay(
+  node: Pick<ExitNode, "relayMode" | "ipv6Capable">,
+  exitTransport: ExitTransportMode = "auto",
+): { text: string; isRelay: boolean } {
+  const rawMode = node.relayMode.trim();
+  const isBaseRelay = rawMode === "中继";
+
+  if (exitTransport === "ipv6") {
+    if (!node.ipv6Capable || isBaseRelay) {
+      return { text: "IPv6 中继", isRelay: true };
+    }
+    return { text: "IPv6 直连", isRelay: false };
+  }
+
+  if (exitTransport === "ipv4") {
+    if (isBaseRelay) {
+      return { text: "中继", isRelay: true };
+    }
+    return { text: "IPv4 直连", isRelay: false };
+  }
+
+  if (isBaseRelay) {
+    return { text: "中继", isRelay: true };
+  }
+  if (rawMode === "IPv6 直连") {
+    return { text: "IPv6 直连", isRelay: false };
+  }
+  if (node.ipv6Capable) {
+    return { text: "双栈 · 直连", isRelay: false };
+  }
+  return { text: rawMode || "直连", isRelay: false };
 }
 
 export function filterExitNodesByOrg(

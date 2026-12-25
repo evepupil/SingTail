@@ -1,8 +1,10 @@
 import { useState } from "react";
 import { TrafficCanvas } from "../components/TrafficCanvas";
+import { EXIT_TRANSPORT_OPTIONS } from "../state/networkSettings";
 import {
   type BreakdownTab,
   type ExitNode,
+  type ExitTransportMode,
   type Organization,
   type TrafficPeriodKey,
   type TrafficReport,
@@ -15,6 +17,7 @@ import {
   getActiveExit,
   getBreakdownColor,
   getExitIpDisplay,
+  getExitRelayDisplay,
   getLatencyMeta,
   type ModalKind,
 } from "../state/selectors";
@@ -32,8 +35,11 @@ interface OverviewViewProps {
   connectionsCount: number;
   traffic: TrafficReport;
   trafficPeriod: TrafficPeriodKey;
+  exitTransport: ExitTransportMode;
+  savingSettings: boolean;
   pinging: boolean;
   onChangePeriod: (period: TrafficPeriodKey) => void;
+  onChangeExitTransport: (mode: ExitTransportMode) => void;
   onSwitchExit: (exitId: string) => void;
   onPingNodes: () => void;
   onElevatePrivilege: () => void;
@@ -62,8 +68,11 @@ export function OverviewView({
   connectionsCount,
   traffic,
   trafficPeriod,
+  exitTransport,
+  savingSettings,
   pinging,
   onChangePeriod,
+  onChangeExitTransport,
   onSwitchExit,
   onPingNodes,
   onElevatePrivilege,
@@ -464,6 +473,21 @@ export function OverviewView({
                   );
                 })}
               </div>
+
+              <div className="seg-tabs" role="group" aria-label="出口传输协议">
+                {EXIT_TRANSPORT_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    disabled={savingSettings}
+                    className={`seg-tab ${exitTransport === opt.value ? "is-active" : ""}`}
+                    data-testid={`overview-transport-${opt.value}`}
+                    onClick={() => onChangeExitTransport(opt.value)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
             </div>
 
             {filteredNodes.length === 0 ? (
@@ -476,6 +500,7 @@ export function OverviewView({
                   const isSelected = node.id === activeExitId;
                   const isVerifying = node.id === verifyingExitId;
                   const latency = getLatencyMeta(node.latencyMs, node.healthy);
+                  const relayMeta = getExitRelayDisplay(node, exitTransport);
                   const nodeDisplayIp =
                     node.publicIp && node.publicIp !== "-"
                       ? node.publicIp
@@ -533,14 +558,13 @@ export function OverviewView({
                         </span>
                         <span
                           style={{
-                            color:
-                              node.relayMode === "中继"
-                                ? "var(--status-amber)"
-                                : "var(--status-green)",
+                            color: relayMeta.isRelay
+                              ? "var(--status-amber)"
+                              : "var(--status-green)",
                             flexShrink: 0,
                           }}
                         >
-                          {node.relayMode}
+                          {relayMeta.text}
                         </span>
                       </div>
                     </button>

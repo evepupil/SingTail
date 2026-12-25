@@ -9,6 +9,14 @@ const (
 	ModeDirect RoutingMode = "direct"
 )
 
+type ExitTransportMode string
+
+const (
+	TransportAuto ExitTransportMode = "auto"
+	TransportIPv6 ExitTransportMode = "ipv6"
+	TransportIPv4 ExitTransportMode = "ipv4"
+)
+
 type RuleAction string
 
 const (
@@ -65,6 +73,7 @@ type ExitNode struct {
 	LatencyMs   int    `json:"latencyMs"`
 	Online      bool   `json:"online"`
 	Healthy     bool   `json:"healthy"`
+	IPv6Capable bool   `json:"ipv6Capable,omitempty"`
 }
 
 // OrgLoginSession tracks an interactive tsnet OAuth login in progress.
@@ -155,21 +164,23 @@ type BannerNotice struct {
 
 // SystemSettings stores user-configurable daemon, TUN, DNS, sniffing, and proxy forwarding preferences.
 type SystemSettings struct {
-	AutoStartService     bool     `json:"autoStartService"`
-	AutoVerifyIP         bool     `json:"autoVerifyIp"`
-	FallbackProxyEnabled bool     `json:"fallbackProxyEnabled"`
-	FallbackProxyAddr    string   `json:"fallbackProxyAddr"`
-	AutoUpdateRulesDays  int      `json:"autoUpdateRulesDays"`
-	TunMTU               int      `json:"tunMtu"`
-	TunExcludePrivate    bool     `json:"tunExcludePrivate"`
-	TunExcludeCN         bool     `json:"tunExcludeCn"`
-	TunExcludeCIDRs      []string `json:"tunExcludeCidrs"`
-	TunStack             string   `json:"tunStack"`
-	SniffTimeoutMs       int      `json:"sniffTimeoutMs"`
-	FindProcess          bool     `json:"findProcess"`
-	CnDNSServer          string   `json:"cnDnsServer"`
-	ProxyDNSServer       string   `json:"proxyDnsServer"`
-	BlockVideoP2P        bool     `json:"blockVideoP2p"`
+	AutoStartService     bool              `json:"autoStartService"`
+	AutoVerifyIP         bool              `json:"autoVerifyIp"`
+	FallbackProxyEnabled bool              `json:"fallbackProxyEnabled"`
+	FallbackProxyAddr    string            `json:"fallbackProxyAddr"`
+	AutoUpdateRulesDays  int               `json:"autoUpdateRulesDays"`
+	ExitTransport        ExitTransportMode `json:"exitTransport"`
+	DirectIPv6Enabled    bool              `json:"directIpv6Enabled"`
+	TunMTU               int               `json:"tunMtu"`
+	TunExcludePrivate    bool              `json:"tunExcludePrivate"`
+	TunExcludeCN         bool              `json:"tunExcludeCn"`
+	TunExcludeCIDRs      []string          `json:"tunExcludeCidrs"`
+	TunStack             string            `json:"tunStack"`
+	SniffTimeoutMs       int               `json:"sniffTimeoutMs"`
+	FindProcess          bool              `json:"findProcess"`
+	CnDNSServer          string            `json:"cnDnsServer"`
+	ProxyDNSServer       string            `json:"proxyDnsServer"`
+	BlockVideoP2P        bool              `json:"blockVideoP2p"`
 }
 
 // DefaultSystemSettings returns the recommended baseline SystemSettings optimized for weak networks and nested routers.
@@ -180,6 +191,8 @@ func DefaultSystemSettings() SystemSettings {
 		FallbackProxyEnabled: false,
 		FallbackProxyAddr:    "127.0.0.1:7897",
 		AutoUpdateRulesDays:  14,
+		ExitTransport:        TransportAuto,
+		DirectIPv6Enabled:    true,
 		TunMTU:               1400,
 		TunExcludePrivate:    true,
 		TunExcludeCN:         true,

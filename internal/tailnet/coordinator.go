@@ -105,6 +105,7 @@ func defaultDemoNodes() []contract.ExitNode {
 			LatencyMs:   138,
 			Online:      true,
 			Healthy:     true,
+			IPv6Capable: true,
 		},
 		{
 			ID:          "ts-hk-cloud",
@@ -119,6 +120,7 @@ func defaultDemoNodes() []contract.ExitNode {
 			LatencyMs:   34,
 			Online:      true,
 			Healthy:     true,
+			IPv6Capable: true,
 		},
 		{
 			ID:          "ts-jp-tokyo",

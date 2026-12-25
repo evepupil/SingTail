@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { SharpSwitch } from "../components/SharpSwitch";
 import {
   CN_DNS_PRESETS,
+  EXIT_TRANSPORT_OPTIONS,
   PROXY_DNS_PRESETS,
   SNIFF_TIMEOUT_MAX,
   SNIFF_TIMEOUT_MIN,
@@ -301,6 +302,26 @@ export function SettingsView({
             </div>
 
             <div className="settings-row">
+              <span className="settings-row-label">出口传输协议</span>
+              <div className="settings-row-control">
+                <div className="seg-tabs" role="group" aria-label="出口传输协议">
+                  {EXIT_TRANSPORT_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      disabled={savingSettings}
+                      className={`seg-tab ${(settings.exitTransport || "auto") === opt.value ? "is-active" : ""}`}
+                      data-testid={`settings-transport-${opt.value}`}
+                      onClick={() => applyPatch({ exitTransport: opt.value })}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="settings-row">
               <span className="settings-row-label">分片上限（MTU）</span>
               <div className="settings-row-control">
                 <div className="seg-tabs" role="group" aria-label="常用 MTU">
@@ -507,6 +528,26 @@ export function SettingsView({
           <section className="settings-block" aria-label="域名解析设置">
             <div className="settings-block-head">
               <span className="eyebrow-mono">域名解析（DNS）</span>
+            </div>
+
+            <div className="settings-row">
+              <div className="settings-row-label">
+                <span>国内直连启用 IPv6</span>
+                <span className="tag-sharp font-mono-ui">
+                  规则/直连模式生效
+                </span>
+              </div>
+              <SharpSwitch
+                checked={settings.directIpv6Enabled}
+                disabled={savingSettings}
+                ariaLabel="国内直连启用 IPv6"
+                testId="switch-direct-ipv6"
+                onToggle={() =>
+                  applyPatch({
+                    directIpv6Enabled: !settings.directIpv6Enabled,
+                  })
+                }
+              />
             </div>
 
             <div className="settings-row">

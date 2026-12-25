@@ -89,14 +89,15 @@ type ClashConnectionsSnapshot struct {
 
 // Runtime supervises the managed sing-box child process and Clash API communication.
 type Runtime struct {
-	mu           sync.Mutex
-	clashAPIAddr string
-	binFinder    func() string
-	cmd          *exec.Cmd
-	doneCh       chan struct{}
-	exitMu       sync.Mutex
-	exitErr      error
-	stderrBuf    *tailBuffer
+	mu             sync.Mutex
+	clashAPIAddr   string
+	binFinder      func() string
+	transportGuard TransportGuard
+	cmd            *exec.Cmd
+	doneCh         chan struct{}
+	exitMu         sync.Mutex
+	exitErr        error
+	stderrBuf      *tailBuffer
 }
 
 // NewRuntime creates a Runtime manager bound to clashAPIAddr (defaults to 127.0.0.1:19090).
@@ -106,9 +107,20 @@ func NewRuntime(clashAPIAddr string) *Runtime {
 		addr = DefaultClashAPIAddr
 	}
 	return &Runtime{
-		clashAPIAddr: addr,
-		binFinder:    FindSingBoxBinary,
+		clashAPIAddr:   addr,
+		binFinder:      FindSingBoxBinary,
+		transportGuard: NewSystemTransportGuard(),
 	}
+}
+
+// SetTransportGuard overrides the TransportGuard implementation (primarily for unit tests).
+func (r *Runtime) SetTransportGuard(guard TransportGuard) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.transportGuard = guard
 }
 
 // ClashAPIAddr returns the configured host:port address for Clash API queries.
@@ -152,6 +164,9 @@ func (r *Runtime) Stop() error {
 }
 
 func (r *Runtime) stopLocked() error {
+	if r.transportGuard != nil {
+		_ = r.transportGuard.Clear(context.Background())
+	}
 	if r.cmd == nil || r.cmd.Process == nil {
 		r.cmd = nil
 		r.doneCh = nil
@@ -225,14 +240,20 @@ func (r *Runtime) ApplyRuntime(ctx context.Context, req RuntimeApplyRequest) err
 	_ = SeedBundledRules(dataDir)
 	rulesDir := filepath.Join(dataDir, "rules")
 
-	cfgBytes, err := GenerateSingBoxConfigWithOptions(
+	normalizedSettings, err := ValidateAndNormalizeSettings(req.Settings)
+	if err != nil {
+		return fmt.Errorf("校验网络设置失败: %w", err)
+	}
+
+	// Pre-validate configuration syntax before stopping any running sing-box instance.
+	precheckBytes, err := GenerateSingBoxConfigWithOptions(
 		req.Orgs,
 		req.Nodes,
 		req.ActiveExitID,
 		req.Mode,
 		req.Rules,
 		req.Providers,
-		req.Settings,
+		normalizedSettings,
 		ConfigOptions{
 			DataDir:      dataDir,
 			RulesDir:     rulesDir,
@@ -245,7 +266,7 @@ func (r *Runtime) ApplyRuntime(ctx context.Context, req RuntimeApplyRequest) err
 	}
 
 	cfgPath := filepath.Join(dataDir, "sing-box-runtime.json")
-	if err := writeFileAtomic(cfgPath, append(cfgBytes, '\n')); err != nil {
+	if err := writeFileAtomic(cfgPath, append(precheckBytes, '\n')); err != nil {
 		return fmt.Errorf("写入 sing-box 配置失败: %w", err)
 	}
 
@@ -265,6 +286,37 @@ func (r *Runtime) ApplyRuntime(ctx context.Context, req RuntimeApplyRequest) err
 		return fmt.Errorf("停止旧 sing-box 进程失败: %w", err)
 	}
 	_ = os.Remove(filepath.Join(dataDir, "cache.db"))
+
+	// Allocate deterministic free UDP ports after the previous sing-box process has released its sockets.
+	endpointPortMap, listenPorts := AllocateEndpointListenPorts(req.Orgs, req.Nodes)
+	cfgBytes, err := GenerateSingBoxConfigWithOptions(
+		req.Orgs,
+		req.Nodes,
+		req.ActiveExitID,
+		req.Mode,
+		req.Rules,
+		req.Providers,
+		normalizedSettings,
+		ConfigOptions{
+			DataDir:       dataDir,
+			RulesDir:      rulesDir,
+			ClashAPIAddr:  r.ClashAPIAddr(),
+			TargetGOOS:    runtime.GOOS,
+			EndpointPorts: endpointPortMap,
+		},
+	)
+	if err != nil {
+		return fmt.Errorf("生成运行态 sing-box 配置失败: %w", err)
+	}
+	if err := writeFileAtomic(cfgPath, append(cfgBytes, '\n')); err != nil {
+		return fmt.Errorf("写入运行态 sing-box 配置失败: %w", err)
+	}
+
+	if r.transportGuard != nil {
+		if err := r.transportGuard.Apply(ctx, binPath, normalizedSettings.ExitTransport, listenPorts); err != nil {
+			return err
+		}
+	}
 
 	stderrBuf := newTailBuffer(maxStderrBuffer)
 	runCmd := newCoreCommand(context.Background(), binPath, "run", "-D", dataDir, "-c", cfgPath)

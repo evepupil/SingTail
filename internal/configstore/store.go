@@ -64,6 +64,9 @@ func normalizeSlices(st *PersistedState) {
 		st.Providers = make([]contract.RuleProvider, 0)
 	}
 	defaults := contract.DefaultSystemSettings()
+	if strings.TrimSpace(string(st.Settings.ExitTransport)) == "" {
+		st.Settings.ExitTransport = defaults.ExitTransport
+	}
 	if st.Settings.TunMTU == 0 {
 		st.Settings.TunMTU = defaults.TunMTU
 	}

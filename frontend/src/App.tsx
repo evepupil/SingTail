@@ -24,6 +24,7 @@ import {
 } from "./state/selectors";
 import type {
   DashboardSnapshot,
+  ExitTransportMode,
   OrgLoginSession,
   RoutingMode,
   RuleAction,
@@ -561,6 +562,23 @@ export function App() {
     [savingSettings, snapshot?.tunEnabled, runMutation],
   );
 
+  const handleChangeExitTransport = useCallback(
+    (mode: ExitTransportMode) => {
+      if (!snapshot || savingSettings) {
+        return;
+      }
+      const current = snapshot.settings.exitTransport || "auto";
+      if (current === mode) {
+        return;
+      }
+      void handleUpdateSettings({
+        ...snapshot.settings,
+        exitTransport: mode,
+      });
+    },
+    [snapshot, savingSettings, handleUpdateSettings],
+  );
+
   const handleFetchExport = useCallback((): Promise<SanitizedExport> => {
     return daemonClient.exportConfig();
   }, []);
@@ -933,8 +951,11 @@ export function App() {
                 connectionsCount={snapshot.connections.length}
                 traffic={snapshot.traffic}
                 trafficPeriod={trafficPeriod}
+                exitTransport={snapshot.settings.exitTransport || "auto"}
+                savingSettings={savingSettings}
                 pinging={pinging}
                 onChangePeriod={handleChangePeriod}
+                onChangeExitTransport={handleChangeExitTransport}
                 onSwitchExit={(id) => void handleSwitchExit(id)}
                 onPingNodes={handlePingNodes}
                 onElevatePrivilege={handleElevatePrivilege}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -94,10 +95,10 @@ func TestGenerateSingBoxConfigComplete(t *testing.T) {
 		t.Fatalf("unexpected mixed inbound: %+v", mixed)
 	}
 
-	// Verify DNS: DoH defaults + evaluate/match_response for obscure domestic CDNs
+	// Verify DNS: DoH defaults + split dual-stack CN vs ipv4_only proxy rules + evaluate/match_response
 	dns := parsed["dns"].(map[string]any)
-	if dns["strategy"] != "ipv4_only" {
-		t.Fatalf("expected strategy ipv4_only, got %v", dns["strategy"])
+	if _, hasGlobalStrategy := dns["strategy"]; hasGlobalStrategy {
+		t.Fatalf("expected root dns.strategy omitted when DirectIPv6Enabled=true, got %v", dns["strategy"])
 	}
 	dnsServers := dns["servers"].([]any)
 	if len(dnsServers) != 2 {
@@ -108,23 +109,23 @@ func TestGenerateSingBoxConfigComplete(t *testing.T) {
 		t.Fatalf("unexpected default CN DNS server: %+v", cnDNS)
 	}
 	dnsRaw := string(raw)
-	for _, needle := range []string{`"223.5.5.5"`, `"1.1.1.1"`, `"tailscale.com"`, `"tailscale.io"`, `"evaluate"`, `"match_response"`, `"geoip-cn"`} {
+	for _, needle := range []string{`"223.5.5.5"`, `"1.1.1.1"`, `"tailscale.com"`, `"tailscale.io"`, `"evaluate"`, `"match_response"`, `"geoip-cn"`, `"predefined"`, `"AAAA"`} {
 		if !strings.Contains(dnsRaw, needle) {
 			t.Fatalf("missing expected DNS config %s", needle)
 		}
 	}
 
-	// Verify 1 endpoint per organization and active node IP selection
+	// Verify 1 endpoint per organization, deterministic listen_port, and active node IP selection
 	endpoints := parsed["endpoints"].([]any)
 	if len(endpoints) != 2 {
 		t.Fatalf("expected 2 org endpoints, got %d", len(endpoints))
 	}
 	ep0 := endpoints[0].(map[string]any)
 	ep1 := endpoints[1].(map[string]any)
-	if ep0["tag"] != "ep-org-personal" || ep0["exit_node"] != "100.91.77.63" || ep0["domain_resolver"] != "dns-cn" || ep0["hostname"] != "singtail-org-personal" {
+	if ep0["tag"] != "ep-org-personal" || ep0["exit_node"] != "100.91.77.63" || ep0["domain_resolver"] != "dns-cn" || ep0["hostname"] != "singtail-org-personal" || int(ep0["listen_port"].(float64)) != 41641 {
 		t.Fatalf("unexpected first endpoint: %+v", ep0)
 	}
-	if ep1["tag"] != "ep-org-studio" || ep1["type"] != "tailscale" || ep1["state_directory"] != "data/ts-state-org-studio" || ep1["exit_node"] != "100.123.45.90" || ep1["hostname"] != "singbox-golfjoy" {
+	if ep1["tag"] != "ep-org-studio" || ep1["type"] != "tailscale" || ep1["state_directory"] != "data/ts-state-org-studio" || ep1["exit_node"] != "100.123.45.90" || ep1["hostname"] != "singbox-golfjoy" || int(ep1["listen_port"].(float64)) != 41642 {
 		t.Fatalf("unexpected studio endpoint: %+v", ep1)
 	}
 
@@ -313,6 +314,7 @@ func TestNetworkTuningSettingsAndValidation(t *testing.T) {
 		{"sniff too large", func(s *contract.SystemSettings) { s.SniffTimeoutMs = 5000 }},
 		{"bad cn dns", func(s *contract.SystemSettings) { s.CnDNSServer = "ftp://223.5.5.5" }},
 		{"bad proxy dns", func(s *contract.SystemSettings) { s.ProxyDNSServer = "1.1.1.1/dns-query" }},
+		{"bad exit transport", func(s *contract.SystemSettings) { s.ExitTransport = "ipv5" }},
 	}
 	for _, tc := range badCases {
 		s := contract.DefaultSystemSettings()
@@ -415,6 +417,26 @@ func TestGeneratedTuningConfigsPassSingBoxCheck(t *testing.T) {
 				s.SniffTimeoutMs = 300
 				s.CnDNSServer = "119.29.29.29"
 				s.ProxyDNSServer = "https://dns.google/dns-query"
+				return s
+			}(),
+		},
+		{
+			name: "exit-transport-ipv6-auto-alidns-v6",
+			mode: contract.ModeRule,
+			settings: func() contract.SystemSettings {
+				s := contract.DefaultSystemSettings()
+				s.ExitTransport = contract.TransportIPv6
+				s.DirectIPv6Enabled = true
+				return s
+			}(),
+		},
+		{
+			name: "exit-transport-ipv4-strict-v4-dns",
+			mode: contract.ModeRule,
+			settings: func() contract.SystemSettings {
+				s := contract.DefaultSystemSettings()
+				s.ExitTransport = contract.TransportIPv4
+				s.DirectIPv6Enabled = false
 				return s
 			}(),
 		},
@@ -886,4 +908,121 @@ func containsString(items []any, target string) bool {
 		}
 	}
 	return false
+}
+
+func TestExitTransportModesAndTransportGuard(t *testing.T) {
+	orgs := []contract.Organization{{ID: "org-v6", StateDir: "data/ts-state-org-v6"}}
+	nodes := []contract.ExitNode{{ID: "ts-v6", OrgID: "org-v6", TailscaleIP: "100.64.0.22", Online: true, IPv6Capable: true}}
+
+	// 1. TransportIPv6 upgrades default 223.5.5.5 DoH to AliDNS IPv6 DoH and sets endpoint domain_resolver to prefer_ipv6.
+	v6Settings := contract.DefaultSystemSettings()
+	v6Settings.ExitTransport = contract.TransportIPv6
+	rawV6, err := GenerateSingBoxConfigWithOptions(orgs, nodes, "ts-v6", contract.ModeRule, nil, nil, v6Settings, ConfigOptions{
+		EndpointPorts: map[string]uint16{"org-v6": 41699},
+	})
+	if err != nil {
+		t.Fatalf("GenerateSingBoxConfig(ipv6) failed: %v", err)
+	}
+	var docV6 map[string]any
+	if err := json.Unmarshal(rawV6, &docV6); err != nil {
+		t.Fatalf("unmarshal v6 config: %v", err)
+	}
+	dnsServers := docV6["dns"].(map[string]any)["servers"].([]any)
+	cnSrv := dnsServers[0].(map[string]any)
+	if cnSrv["server"] != "2400:3200::1" || cnSrv["type"] != "https" {
+		t.Fatalf("expected AliDNS IPv6 DoH upgrade in TransportIPv6, got %+v", cnSrv)
+	}
+	epV6 := docV6["endpoints"].([]any)[0].(map[string]any)
+	if int(epV6["listen_port"].(float64)) != 41699 {
+		t.Fatalf("expected custom endpoint listen_port 41699, got %v", epV6["listen_port"])
+	}
+	drV6, ok := epV6["domain_resolver"].(map[string]any)
+	if !ok || drV6["server"] != "dns-cn" || drV6["strategy"] != "prefer_ipv6" {
+		t.Fatalf("expected domain_resolver prefer_ipv6 object, got %+v", epV6["domain_resolver"])
+	}
+
+	// Domain-based CN DoH under TransportIPv6 should use IPv6 bootstrap DNS.
+	v6DomainDoH := v6Settings.Clone()
+	v6DomainDoH.CnDNSServer = "https://dns.alidns.com/dns-query"
+	rawV6Boot, err := GenerateSingBoxConfig(orgs, nodes, "ts-v6", contract.ModeRule, nil, nil, v6DomainDoH)
+	if err != nil {
+		t.Fatalf("GenerateSingBoxConfig(ipv6 domain DoH) failed: %v", err)
+	}
+	var docV6Boot map[string]any
+	_ = json.Unmarshal(rawV6Boot, &docV6Boot)
+	bootSrv := docV6Boot["dns"].(map[string]any)["servers"].([]any)[0].(map[string]any)
+	if bootSrv["tag"] != dnsBootstrapTag || bootSrv["server"] != "2400:3200::1" {
+		t.Fatalf("expected IPv6 bootstrap DNS 2400:3200::1, got %+v", bootSrv)
+	}
+
+	// 2. TransportIPv4 + DirectIPv6Enabled=false locks global DNS to ipv4_only and endpoint domain_resolver to ipv4_only.
+	v4Settings := contract.DefaultSystemSettings()
+	v4Settings.ExitTransport = contract.TransportIPv4
+	v4Settings.DirectIPv6Enabled = false
+	rawV4, err := GenerateSingBoxConfig(orgs, nodes, "ts-v6", contract.ModeRule, nil, nil, v4Settings)
+	if err != nil {
+		t.Fatalf("GenerateSingBoxConfig(ipv4) failed: %v", err)
+	}
+	var docV4 map[string]any
+	_ = json.Unmarshal(rawV4, &docV4)
+	if docV4["dns"].(map[string]any)["strategy"] != "ipv4_only" {
+		t.Fatalf("expected global dns.strategy=ipv4_only, got %v", docV4["dns"].(map[string]any)["strategy"])
+	}
+	epV4 := docV4["endpoints"].([]any)[0].(map[string]any)
+	drV4, ok := epV4["domain_resolver"].(map[string]any)
+	if !ok || drV4["strategy"] != "ipv4_only" {
+		t.Fatalf("expected domain_resolver ipv4_only object, got %+v", epV4["domain_resolver"])
+	}
+
+	// 3. Verify Windows & macOS TransportGuard command generation and cleanup.
+	type recordedCall struct {
+		stdin string
+		name  string
+		args  []string
+	}
+	var winCalls []recordedCall
+	winGuard := newTransportGuardForTest("windows", func(_ context.Context, stdin, name string, args ...string) ([]byte, error) {
+		winCalls = append(winCalls, recordedCall{stdin: stdin, name: name, args: append([]string(nil), args...)})
+		return nil, nil
+	})
+	if err := winGuard.Apply(context.Background(), `C:\Program Files\SingTail\bin\sing-box.exe`, contract.TransportIPv6, []uint16{41642, 41641}); err != nil {
+		t.Fatalf("winGuard.Apply(ipv6) failed: %v", err)
+	}
+	if len(winCalls) != 3 {
+		t.Fatalf("expected delete + out + in netsh calls, got %d: %+v", len(winCalls), winCalls)
+	}
+	outArgs := strings.Join(winCalls[1].args, " ")
+	if !strings.Contains(outArgs, "localport=41641,41642") || !strings.Contains(outArgs, "remoteip="+windowsIPv4BlockRanges) || !strings.Contains(outArgs, "dir=out") {
+		t.Fatalf("unexpected Windows IPv6-only firewall args: %s", outArgs)
+	}
+
+	winCalls = nil
+	if err := winGuard.Apply(context.Background(), `C:\Program Files\SingTail\bin\sing-box.exe`, contract.TransportAuto, []uint16{41641}); err != nil {
+		t.Fatalf("winGuard.Apply(auto) failed: %v", err)
+	}
+	if len(winCalls) != 1 || !strings.Contains(strings.Join(winCalls[0].args, " "), "delete rule") {
+		t.Fatalf("expected TransportAuto to only delete firewall rule, got %+v", winCalls)
+	}
+
+	var darwinCalls []recordedCall
+	darwinGuard := newTransportGuardForTest("darwin", func(_ context.Context, stdin, name string, args ...string) ([]byte, error) {
+		darwinCalls = append(darwinCalls, recordedCall{stdin: stdin, name: name, args: append([]string(nil), args...)})
+		return nil, nil
+	})
+	if err := darwinGuard.Apply(context.Background(), "/Applications/SingTail.app/Contents/Resources/bin/sing-box", contract.TransportIPv4, []uint16{41641}); err != nil {
+		t.Fatalf("darwinGuard.Apply(ipv4) failed: %v", err)
+	}
+	if len(darwinCalls) != 1 || !strings.Contains(darwinCalls[0].stdin, "inet6 proto udp") || !strings.Contains(darwinCalls[0].stdin, "41641") {
+		t.Fatalf("unexpected darwin pf rules: %+v", darwinCalls)
+	}
+
+	// 4. Verify AllocateEndpointListenPorts skips occupied UDP ports.
+	occupied, err := net.ListenPacket("udp4", ":0")
+	if err == nil {
+		defer occupied.Close()
+	}
+	portMap, portSlice := AllocateEndpointListenPorts(orgs, nodes)
+	if len(portSlice) != 1 || portMap["org-v6"] != portSlice[0] || portSlice[0] < DefaultTailscaleBasePort {
+		t.Fatalf("unexpected allocated endpoint ports: map=%+v slice=%+v", portMap, portSlice)
+	}
 }

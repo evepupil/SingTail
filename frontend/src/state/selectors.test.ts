@@ -14,6 +14,7 @@ import {
   getActionMeta,
   getActiveExit,
   getExitIpDisplay,
+  getExitRelayDisplay,
   getLatencyMeta,
   getTunStatusDisplay,
 } from "./selectors";
@@ -243,6 +244,33 @@ describe("exit selectors", () => {
       ipText: "68.225.41.109",
       badgeText: "离线",
       badgeClass: "tag-sharp tag-red",
+    });
+  });
+
+  it("formats exit relay display across auto, ipv6, and ipv4 transport modes", () => {
+    expect(getExitRelayDisplay({ relayMode: "直连", ipv6Capable: true }, "auto")).toEqual({
+      text: "双栈 · 直连",
+      isRelay: false,
+    });
+    expect(getExitRelayDisplay({ relayMode: "直连", ipv6Capable: false }, "auto")).toEqual({
+      text: "直连",
+      isRelay: false,
+    });
+    expect(getExitRelayDisplay({ relayMode: "直连", ipv6Capable: true }, "ipv6")).toEqual({
+      text: "IPv6 直连",
+      isRelay: false,
+    });
+    expect(getExitRelayDisplay({ relayMode: "直连", ipv6Capable: false }, "ipv6")).toEqual({
+      text: "IPv6 中继",
+      isRelay: true,
+    });
+    expect(getExitRelayDisplay({ relayMode: "直连", ipv6Capable: true }, "ipv4")).toEqual({
+      text: "IPv4 直连",
+      isRelay: false,
+    });
+    expect(getExitRelayDisplay({ relayMode: "中继", ipv6Capable: true }, "ipv4")).toEqual({
+      text: "中继",
+      isRelay: true,
     });
   });
 });

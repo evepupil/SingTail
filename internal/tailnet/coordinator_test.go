@@ -349,3 +349,18 @@ func TestCoordinatorConcurrentAccess(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestPeerHasPublicIPv6Endpoint(t *testing.T) {
+	if PeerHasPublicIPv6Endpoint([]string{"43.153.149.111:41641", "10.0.0.2:41641"}, "") {
+		t.Fatal("expected IPv4-only peer to report IPv6Capable=false")
+	}
+	if PeerHasPublicIPv6Endpoint([]string{"[fe80::1]:41641", "[fd7a:115c:a1e0::2]:41641", "[::1]:41641"}, "") {
+		t.Fatal("expected link-local, ULA, and loopback IPv6 addresses to be excluded")
+	}
+	if !PeerHasPublicIPv6Endpoint([]string{"141.11.138.251:41641", "[2a12:bec0:164:113c::]:41641"}, "") {
+		t.Fatal("expected dual-stack peer with global IPv6 endpoint to report IPv6Capable=true")
+	}
+	if !PeerHasPublicIPv6Endpoint(nil, "[240e:3b7:3240::8]:41641") {
+		t.Fatal("expected active public IPv6 CurAddr to report IPv6Capable=true")
+	}
+}

@@ -733,6 +733,34 @@ func buildLiveTrayActions(apiBaseURL string) []syswin.TrayAction {
 				_ = postJSONViaAPI(apiBaseURL+"/api/mode", contract.SetModeRequest{Mode: contract.ModeDirect})
 			},
 		},
+		{Separator: true},
+		{
+			Label:   "出口传输：双栈",
+			Checked: snap.Settings.ExitTransport == "" || snap.Settings.ExitTransport == contract.TransportAuto,
+			OnClick: func() {
+				next := snap.Settings.Clone()
+				next.ExitTransport = contract.TransportAuto
+				_ = putJSONViaAPI(apiBaseURL+"/api/settings", next)
+			},
+		},
+		{
+			Label:   "出口传输：仅 IPv6",
+			Checked: snap.Settings.ExitTransport == contract.TransportIPv6,
+			OnClick: func() {
+				next := snap.Settings.Clone()
+				next.ExitTransport = contract.TransportIPv6
+				_ = putJSONViaAPI(apiBaseURL+"/api/settings", next)
+			},
+		},
+		{
+			Label:   "出口传输：仅 IPv4",
+			Checked: snap.Settings.ExitTransport == contract.TransportIPv4,
+			OnClick: func() {
+				next := snap.Settings.Clone()
+				next.ExitTransport = contract.TransportIPv4
+				_ = putJSONViaAPI(apiBaseURL+"/api/settings", next)
+			},
+		},
 	}
 
 	if len(snap.ExitNodes) > 0 {
@@ -792,12 +820,25 @@ func toggleTunViaAPI(apiBaseURL string) error {
 }
 
 func postJSONViaAPI(endpoint string, body any) error {
+	return sendJSONViaAPI(http.MethodPost, endpoint, body)
+}
+
+func putJSONViaAPI(endpoint string, body any) error {
+	return sendJSONViaAPI(http.MethodPut, endpoint, body)
+}
+
+func sendJSONViaAPI(method, endpoint string, body any) error {
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return err
 	}
+	req, err := http.NewRequest(method, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
 	client := &http.Client{Timeout: 60 * time.Second}
-	resp, err := client.Post(endpoint, "application/json", bytes.NewReader(payload))
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}

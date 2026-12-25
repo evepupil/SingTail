@@ -116,6 +116,8 @@ func TestSaveAndLoadAtomic(t *testing.T) {
 			FallbackProxyEnabled: true,
 			FallbackProxyAddr:    "127.0.0.1:7890",
 			AutoUpdateRulesDays:  7,
+			ExitTransport:        contract.TransportIPv6,
+			DirectIPv6Enabled:    false,
 			TunMTU:               1500,
 			TunExcludePrivate:    false,
 			TunExcludeCIDRs:      []string{"192.168.50.0/24"},
@@ -192,6 +194,9 @@ func TestLoadLegacyStateFillsNetworkTuningDefaults(t *testing.T) {
 	}
 	if got.Settings.CnDNSServer != "https://223.5.5.5/dns-query" || got.Settings.ProxyDNSServer != "https://1.1.1.1/dns-query" {
 		t.Fatalf("expected legacy upgrade DNS defaults, got %+v", got.Settings)
+	}
+	if got.Settings.ExitTransport != contract.TransportAuto || !got.Settings.DirectIPv6Enabled {
+		t.Fatalf("expected legacy upgrade exitTransport=auto and directIpv6Enabled=true, got %+v", got.Settings)
 	}
 }
 

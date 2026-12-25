@@ -31,7 +31,7 @@ import (
 
 const (
 	// DaemonBuildTag identifies the active daemon feature generation for desktop mismatch detection.
-	DaemonBuildTag = "20261210-mode-hot-switch-fix"
+	DaemonBuildTag = "20261226-exit-transport-ipv6"
 
 	defaultDataDir     = "./data"
 	defaultMixedProxy  = engine.DefaultMixedProxy
@@ -1044,6 +1044,10 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusInternalServerError, fmt.Sprintf("应用新网络设置失败，已恢复原配置: %v", reloadErr))
 			return
 		}
+		tunOn, curMode, curExitID, _, _ := s.ctrl.State()
+		if prev.ExitTransport != normalized.ExitTransport && tunOn && curMode != contract.ModeDirect && normalized.AutoVerifyIP && curExitID != "" {
+			go s.probeAndSavePublicIPAsync(curExitID)
+		}
 	}
 
 	if err := s.saveState(); err != nil {
@@ -1054,7 +1058,9 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 func settingsRequireRuntimeReload(prev, next contract.SystemSettings) bool {
-	if prev.FallbackProxyEnabled != next.FallbackProxyEnabled ||
+	if prev.ExitTransport != next.ExitTransport ||
+		prev.DirectIPv6Enabled != next.DirectIPv6Enabled ||
+		prev.FallbackProxyEnabled != next.FallbackProxyEnabled ||
 		prev.FallbackProxyAddr != next.FallbackProxyAddr ||
 		prev.TunMTU != next.TunMTU ||
 		prev.TunExcludePrivate != next.TunExcludePrivate ||

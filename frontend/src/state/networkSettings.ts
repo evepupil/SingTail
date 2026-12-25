@@ -1,4 +1,4 @@
-import type { Rule, TunStack } from "../types/contract";
+import type { ExitTransportMode, Rule, TunStack } from "../types/contract";
 
 export const TUN_MTU_MIN = 1280;
 export const TUN_MTU_MAX = 1500;
@@ -25,6 +25,15 @@ export const TUN_STACK_OPTIONS: ReadonlyArray<{
   { value: "gvisor", label: "gvisor" },
 ];
 
+export const EXIT_TRANSPORT_OPTIONS: ReadonlyArray<{
+  value: ExitTransportMode;
+  label: string;
+}> = [
+  { value: "auto", label: "双栈" },
+  { value: "ipv6", label: "仅 IPv6" },
+  { value: "ipv4", label: "仅 IPv4" },
+];
+
 export interface DnsPreset {
   id: string;
   label: string;
@@ -33,6 +42,7 @@ export interface DnsPreset {
 
 export const CN_DNS_PRESETS: readonly DnsPreset[] = [
   { id: "ali-doh", label: "阿里 DoH", value: "https://223.5.5.5/dns-query" },
+  { id: "ali-doh-v6", label: "阿里 DoH (IPv6)", value: "https://[2400:3200::1]/dns-query" },
   { id: "tx-doh", label: "腾讯 DoH", value: "https://doh.pub/dns-query" },
   { id: "ali-udp", label: "阿里 UDP", value: "223.5.5.5" },
   { id: "tx-udp", label: "腾讯 UDP", value: "119.29.29.29" },

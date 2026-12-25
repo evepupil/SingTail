@@ -15,25 +15,27 @@ import (
 )
 
 const (
-	defaultExitTag      = "默认出口"
-	directTag           = "direct"
-	fallbackProxyTag    = "fallback-proxy"
-	dnsCNTag            = "dns-cn"
-	dnsProxyTag         = "dns-proxy"
-	DefaultMixedPort    = 17899
-	DefaultMixedProxy   = "127.0.0.1:17899"
-	defaultTunInterface = "singtail"
-	defaultTunCIDR      = "172.19.0.5/30"
-	tailscaleCGNATCIDR  = "100.64.0.0/10"
-	DefaultClashAPIAddr = "127.0.0.1:19090"
+	defaultExitTag           = "默认出口"
+	directTag                = "direct"
+	fallbackProxyTag         = "fallback-proxy"
+	dnsCNTag                 = "dns-cn"
+	dnsProxyTag              = "dns-proxy"
+	DefaultMixedPort         = 17899
+	DefaultMixedProxy        = "127.0.0.1:17899"
+	defaultTunInterface      = "singtail"
+	defaultTunCIDR           = "172.19.0.5/30"
+	tailscaleCGNATCIDR       = "100.64.0.0/10"
+	DefaultClashAPIAddr      = "127.0.0.1:19090"
+	DefaultTailscaleBasePort = uint16(41641)
 )
 
 // ConfigOptions controls platform-specific and runtime paths for sing-box config generation.
 type ConfigOptions struct {
-	DataDir      string
-	RulesDir     string
-	ClashAPIAddr string
-	TargetGOOS   string
+	DataDir       string
+	RulesDir      string
+	ClashAPIAddr  string
+	TargetGOOS    string
+	EndpointPorts map[string]uint16
 }
 
 type singBoxConfig struct {
@@ -65,7 +67,7 @@ type singBoxDNS struct {
 	Servers  []map[string]any `json:"servers"`
 	Rules    []map[string]any `json:"rules"`
 	Final    string           `json:"final"`
-	Strategy string           `json:"strategy"`
+	Strategy string           `json:"strategy,omitempty"`
 }
 
 type singBoxRoute struct {
@@ -127,7 +129,7 @@ func GenerateSingBoxConfigWithOptions(
 	}
 	dataDir := strings.TrimSpace(opts.DataDir)
 
-	endpoints, epTags, activeOrgID := buildOrgEndpoints(orgs, nodes, activeExitID)
+	endpoints, epTags, activeOrgID, _ := buildOrgEndpoints(orgs, nodes, activeExitID, normalizedSettings.ExitTransport, opts.EndpointPorts)
 
 	selectorOutbounds := make([]string, 0, len(epTags)+1)
 	selectorOutbounds = append(selectorOutbounds, epTags...)
@@ -247,7 +249,9 @@ func buildOrgEndpoints(
 	orgs []contract.Organization,
 	nodes []contract.ExitNode,
 	activeExitID string,
-) (endpoints []map[string]any, epTags []string, activeOrgID string) {
+	transport contract.ExitTransportMode,
+	portOverrides map[string]uint16,
+) (endpoints []map[string]any, epTags []string, activeOrgID string, listenPorts []uint16) {
 	orgMap := make(map[string]contract.Organization, len(orgs))
 	orgOrder := make([]string, 0, len(orgs))
 	seenOrg := make(map[string]bool, len(orgs))
@@ -280,6 +284,9 @@ func buildOrgEndpoints(
 
 	endpoints = make([]map[string]any, 0, len(orgOrder))
 	epTags = make([]string, 0, len(orgOrder))
+	listenPorts = make([]uint16, 0, len(orgOrder))
+	usedPorts := make(map[uint16]bool, len(orgOrder))
+	nextFallbackPort := DefaultTailscaleBasePort
 
 	// Emit one tailscale endpoint per organization to avoid state_directory lock contention.
 	for _, orgID := range orgOrder {
@@ -308,6 +315,34 @@ func buildOrgEndpoints(
 			nodeHost = sanitizeEndpointHostname("singtail-" + orgID)
 		}
 
+		listenPort := uint16(0)
+		if portOverrides != nil {
+			listenPort = portOverrides[orgID]
+		}
+		if listenPort == 0 || usedPorts[listenPort] {
+			for usedPorts[nextFallbackPort] && nextFallbackPort < 65500 {
+				nextFallbackPort++
+			}
+			listenPort = nextFallbackPort
+			nextFallbackPort++
+		}
+		usedPorts[listenPort] = true
+		listenPorts = append(listenPorts, listenPort)
+
+		var domainResolver any = dnsCNTag
+		switch transport {
+		case contract.TransportIPv6:
+			domainResolver = map[string]any{
+				"server":   dnsCNTag,
+				"strategy": "prefer_ipv6",
+			}
+		case contract.TransportIPv4:
+			domainResolver = map[string]any{
+				"server":   dnsCNTag,
+				"strategy": "ipv4_only",
+			}
+		}
+
 		epTag := "ep-" + orgID
 		ep := map[string]any{
 			"type":                       "tailscale",
@@ -318,8 +353,9 @@ func buildOrgEndpoints(
 			"exit_node_allow_lan_access": true,
 			"accept_routes":              false,
 			"ephemeral":                  false,
+			"listen_port":                listenPort,
 			"udp_timeout":                "5m",
-			"domain_resolver":            dnsCNTag,
+			"domain_resolver":            domainResolver,
 		}
 		if cu := strings.TrimSpace(org.ControlURL); cu != "" {
 			ep["control_url"] = cu
@@ -328,7 +364,7 @@ func buildOrgEndpoints(
 		epTags = append(epTags, epTag)
 	}
 
-	return endpoints, epTags, activeOrgID
+	return endpoints, epTags, activeOrgID, listenPorts
 }
 
 func selectDefaultOutbound(epTags []string, activeOrgID, fallback string) string {
@@ -344,7 +380,7 @@ func selectDefaultOutbound(epTags []string, activeOrgID, fallback string) string
 }
 
 func resolveDefaultSelectorOutbound(orgs []contract.Organization, nodes []contract.ExitNode, activeExitID string) string {
-	_, epTags, activeOrgID := buildOrgEndpoints(orgs, nodes, activeExitID)
+	_, epTags, activeOrgID, _ := buildOrgEndpoints(orgs, nodes, activeExitID, contract.TransportAuto, nil)
 	if len(epTags) == 0 {
 		return directTag
 	}

@@ -1,6 +1,7 @@
 // Strict TypeScript mirror of internal/contract/types.go
 
 export type RoutingMode = "rule" | "global" | "direct";
+export type ExitTransportMode = "auto" | "ipv6" | "ipv4";
 export type RuleAction = "EXIT" | "DIRECT" | "FALLBACK_PROXY" | "REJECT";
 export type RuleType =
   | "DOMAIN-SUFFIX"
@@ -37,6 +38,7 @@ export interface ExitNode {
   latencyMs: number;
   online: boolean;
   healthy: boolean;
+  ipv6Capable?: boolean;
 }
 
 export interface OrgLoginSession {
@@ -123,6 +125,8 @@ export interface SystemSettings {
   fallbackProxyEnabled: boolean;
   fallbackProxyAddr: string;
   autoUpdateRulesDays: number;
+  exitTransport: ExitTransportMode;
+  directIpv6Enabled: boolean;
   tunMtu: number;
   tunExcludePrivate: boolean;
   tunExcludeCn: boolean;

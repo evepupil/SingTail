@@ -42,6 +42,9 @@ describe("networkSettings helpers", () => {
     expect(matchDnsPresetValue("https://223.5.5.5/dns-query", CN_DNS_PRESETS)).toBe(
       "https://223.5.5.5/dns-query",
     );
+    expect(matchDnsPresetValue("https://[2400:3200::1]/dns-query", CN_DNS_PRESETS)).toBe(
+      "https://[2400:3200::1]/dns-query",
+    );
     expect(matchDnsPresetValue("https://dns.alidns.com/dns-query", CN_DNS_PRESETS)).toBe(
       "__custom__",
     );

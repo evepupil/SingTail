@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sort"
@@ -222,6 +223,9 @@ func (c *Coordinator) RefreshOrgFromTsnet(ctx context.Context, orgID string) ([]
 			}
 			if prev.LatencyMs > 0 {
 				newNodes[i].LatencyMs = prev.LatencyMs
+			}
+			if !newNodes[i].IPv6Capable && prev.IPv6Capable {
+				newNodes[i].IPv6Capable = true
 			}
 		}
 	}
@@ -627,9 +631,14 @@ func extractOrgAndNodesFromStatus(orgID, stateDir, alias, controlURL string, st 
 		}
 
 		region := resolvePeerRegion(peer)
+		ipv6Capable := PeerHasPublicIPv6Endpoint(peer.Addrs, peer.CurAddr)
 		relayMode := "中继"
-		if strings.TrimSpace(peer.CurAddr) != "" {
-			relayMode = "直连"
+		if cur := strings.TrimSpace(peer.CurAddr); cur != "" {
+			if isPublicIPv6AddrPort(cur) {
+				relayMode = "IPv6 直连"
+			} else {
+				relayMode = "直连"
+			}
 		}
 
 		peerSuffix := sanitizeSlug(string(peer.ID))
@@ -654,6 +663,7 @@ func extractOrgAndNodesFromStatus(orgID, stateDir, alias, controlURL string, st 
 			LatencyMs:   0,
 			Online:      peer.Online,
 			Healthy:     peer.Online,
+			IPv6Capable: ipv6Capable,
 		})
 	}
 
@@ -760,4 +770,49 @@ func nonNilContext(ctx context.Context) context.Context {
 		return context.Background()
 	}
 	return ctx
+}
+
+// PeerHasPublicIPv6Endpoint reports whether any advertised endpoint address or current direct address
+// of a Tailscale peer is a globally routable public IPv6 address.
+func PeerHasPublicIPv6Endpoint(addrs []string, curAddr string) bool {
+	if isPublicIPv6AddrPort(curAddr) {
+		return true
+	}
+	for _, raw := range addrs {
+		if isPublicIPv6AddrPort(raw) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPublicIPv6AddrPort(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return false
+	}
+	var addr netip.Addr
+	if ap, err := netip.ParseAddrPort(trimmed); err == nil {
+		addr = ap.Addr()
+	} else if host, _, splitErr := net.SplitHostPort(trimmed); splitErr == nil {
+		parsed, parseErr := netip.ParseAddr(strings.Trim(host, "[]"))
+		if parseErr != nil {
+			return false
+		}
+		addr = parsed
+	} else if parsed, parseErr := netip.ParseAddr(strings.Trim(trimmed, "[]")); parseErr == nil {
+		addr = parsed
+	} else {
+		return false
+	}
+
+	addr = addr.Unmap()
+	if !addr.Is6() {
+		return false
+	}
+	if addr.IsLoopback() || addr.IsUnspecified() || addr.IsPrivate() ||
+		addr.IsLinkLocalUnicast() || addr.IsLinkLocalMulticast() || addr.IsMulticast() {
+		return false
+	}
+	return true
 }

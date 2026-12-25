@@ -27,7 +27,10 @@ const (
 	DefaultSniffTimeoutMs = 150
 
 	dnsBootstrapTag       = "dns-bootstrap"
+	defaultCnDoHIPv4      = "https://223.5.5.5/dns-query"
+	defaultCnDoHIPv6      = "https://[2400:3200::1]/dns-query"
 	defaultBootstrapDNSIP = "223.5.5.5"
+	defaultBootstrapIPv6  = "2400:3200::1"
 )
 
 var (
@@ -63,6 +66,16 @@ func ValidateAndNormalizeSettings(in contract.SystemSettings) (contract.SystemSe
 
 	if out.AutoUpdateRulesDays < 0 {
 		return contract.SystemSettings{}, errors.New("规则更新周期不能为负数")
+	}
+
+	out.ExitTransport = contract.ExitTransportMode(strings.ToLower(strings.TrimSpace(string(out.ExitTransport))))
+	if out.ExitTransport == "" {
+		out.ExitTransport = defaults.ExitTransport
+	}
+	switch out.ExitTransport {
+	case contract.TransportAuto, contract.TransportIPv6, contract.TransportIPv4:
+	default:
+		return contract.SystemSettings{}, fmt.Errorf("不支持的出口传输协议 %q（仅支持 auto / ipv6 / ipv4）", out.ExitTransport)
 	}
 
 	if out.TunMTU == 0 {
@@ -263,7 +276,16 @@ func buildDNSConfig(
 	availableRuleSets map[string]bool,
 	settings contract.SystemSettings,
 ) (singBoxDNS, error) {
-	cnServer, cnNeedsBootstrap, err := parseDNSServerSpec(settings.CnDNSServer, dnsCNTag, "", dnsBootstrapTag)
+	effectiveCnDNS := strings.TrimSpace(settings.CnDNSServer)
+	bootstrapIP := defaultBootstrapDNSIP
+	if settings.ExitTransport == contract.TransportIPv6 {
+		bootstrapIP = defaultBootstrapIPv6
+		if effectiveCnDNS == defaultCnDoHIPv4 {
+			effectiveCnDNS = defaultCnDoHIPv6
+		}
+	}
+
+	cnServer, cnNeedsBootstrap, err := parseDNSServerSpec(effectiveCnDNS, dnsCNTag, "", dnsBootstrapTag)
 	if err != nil {
 		return singBoxDNS{}, err
 	}
@@ -277,7 +299,7 @@ func buildDNSConfig(
 		servers = append(servers, map[string]any{
 			"tag":    dnsBootstrapTag,
 			"type":   "udp",
-			"server": defaultBootstrapDNSIP,
+			"server": bootstrapIP,
 		})
 	}
 	servers = append(servers, cnServer, proxyServer)
@@ -287,20 +309,34 @@ func buildDNSConfig(
 		dnsFinal = dnsCNTag
 	}
 
-	dnsRules := []map[string]any{
-		{
-			"clash_mode": "Direct",
-			"server":     dnsCNTag,
-		},
-		{
-			"clash_mode": "Global",
-			"server":     dnsProxyTag,
-		},
-		{
-			"domain_suffix": []string{"tailscale.com", "tailscale.io"},
-			"server":        dnsCNTag,
-		},
+	// Lock global DNS to ipv4_only only when both direct IPv6 is disabled and exit transport is strictly IPv4.
+	// Otherwise allow dual-stack at the root and emit sing-box 1.14+ native predefined empty NOERROR rules for
+	// AAAA/HTTPS queries on proxy-bound domains so overseas dual-stack sites never leak IPv6 onto the physical NIC.
+	globalIPv4Only := !settings.DirectIPv6Enabled && settings.ExitTransport == contract.TransportIPv4
+	appendDNSServerRule := func(rulesOut []map[string]any, match map[string]any, server string, ipv4Only bool) []map[string]any {
+		if !globalIPv4Only && ipv4Only {
+			blockV6 := make(map[string]any, len(match)+2)
+			for k, v := range match {
+				blockV6[k] = v
+			}
+			blockV6["query_type"] = []string{"AAAA", "HTTPS"}
+			blockV6["action"] = "predefined"
+			rulesOut = append(rulesOut, blockV6)
+		}
+		routeRule := make(map[string]any, len(match)+1)
+		for k, v := range match {
+			routeRule[k] = v
+		}
+		routeRule["server"] = server
+		return append(rulesOut, routeRule)
 	}
+	directIPv4Only := !settings.DirectIPv6Enabled
+	tailscaleControlIPv4Only := settings.ExitTransport == contract.TransportIPv4
+
+	dnsRules := make([]map[string]any, 0, 16)
+	dnsRules = appendDNSServerRule(dnsRules, map[string]any{"clash_mode": "Direct"}, dnsCNTag, directIPv4Only)
+	dnsRules = appendDNSServerRule(dnsRules, map[string]any{"clash_mode": "Global"}, dnsProxyTag, true)
+	dnsRules = appendDNSServerRule(dnsRules, map[string]any{"domain_suffix": []string{"tailscale.com", "tailscale.io"}}, dnsCNTag, tailscaleControlIPv4Only)
 
 	// Mirror user domain and geosite rules so custom direct/exit domains resolve on the matching DNS server.
 	for _, r := range rules {
@@ -308,11 +344,14 @@ func buildDNSConfig(
 			continue
 		}
 		var targetServer string
+		ruleIPv4Only := true
 		switch r.Action {
 		case contract.ActionDirect:
 			targetServer = dnsCNTag
+			ruleIPv4Only = directIPv4Only
 		case contract.ActionExit, contract.ActionFallbackProxy:
 			targetServer = dnsProxyTag
+			ruleIPv4Only = true
 		default:
 			continue
 		}
@@ -322,47 +361,35 @@ func buildDNSConfig(
 		}
 		switch r.Type {
 		case contract.RuleDomainSuffix:
-			dnsRules = append(dnsRules, map[string]any{
-				"domain_suffix": items,
-				"server":        targetServer,
-			})
+			dnsRules = appendDNSServerRule(dnsRules, map[string]any{"domain_suffix": items}, targetServer, ruleIPv4Only)
 		case contract.RuleDomainKeyword:
-			dnsRules = append(dnsRules, map[string]any{
-				"domain_keyword": items,
-				"server":         targetServer,
-			})
+			dnsRules = appendDNSServerRule(dnsRules, map[string]any{"domain_keyword": items}, targetServer, ruleIPv4Only)
 		case contract.RuleSet:
 			domainSets := filterDomainRuleSets(items, ruleSets, availableRuleSets)
 			if len(domainSets) > 0 {
-				dnsRules = append(dnsRules, map[string]any{
-					"rule_set": domainSets,
-					"server":   targetServer,
-				})
+				dnsRules = appendDNSServerRule(dnsRules, map[string]any{"rule_set": domainSets}, targetServer, ruleIPv4Only)
 			}
 		}
 	}
 
-	dnsRules = append(dnsRules, map[string]any{
-		"domain_suffix": []string{"cn"},
-		"server":        dnsCNTag,
-	})
+	dnsRules = appendDNSServerRule(dnsRules, map[string]any{"domain_suffix": []string{"cn"}}, dnsCNTag, directIPv4Only)
 
 	if isRuleSetUsable("geosite-cn", ruleSets, availableRuleSets) {
-		dnsRules = append(dnsRules, map[string]any{
-			"rule_set": []string{"geosite-cn"},
-			"server":   dnsCNTag,
-		})
+		dnsRules = appendDNSServerRule(dnsRules, map[string]any{"rule_set": []string{"geosite-cn"}}, dnsCNTag, directIPv4Only)
 	}
 	if isRuleSetUsable("geosite-geolocation-!cn", ruleSets, availableRuleSets) {
-		dnsRules = append(dnsRules, map[string]any{
-			"rule_set": []string{"geosite-geolocation-!cn"},
-			"server":   dnsProxyTag,
-		})
+		dnsRules = appendDNSServerRule(dnsRules, map[string]any{"rule_set": []string{"geosite-geolocation-!cn"}}, dnsProxyTag, true)
 	}
 
 	// For unlisted domains in Rule mode, probe via domestic DNS first and keep the answer when
 	// it resolves to a domestic or private IP, avoiding overseas DNS detours for obscure domestic CDNs.
 	if isRuleSetUsable("geoip-cn", ruleSets, availableRuleSets) {
+		if !globalIPv4Only && directIPv4Only {
+			dnsRules = append(dnsRules, map[string]any{
+				"query_type": []string{"AAAA", "HTTPS"},
+				"action":     "predefined",
+			})
+		}
 		dnsRules = append(dnsRules,
 			map[string]any{
 				"action": "evaluate",
@@ -381,17 +408,20 @@ func buildDNSConfig(
 		)
 	}
 
-	// Ensure "Rule" is always registered in Clash mode-list even when starting in Global or Direct mode.
-	dnsRules = append(dnsRules, map[string]any{
-		"clash_mode": "Rule",
-		"server":     dnsProxyTag,
-	})
+	// Ensure "Rule" is always registered in Clash mode-list even when starting in Global or Direct mode,
+	// and suppress AAAA/HTTPS answers for unlisted overseas domains routed via dns-proxy.
+	dnsRules = appendDNSServerRule(dnsRules, map[string]any{"clash_mode": "Rule"}, dnsProxyTag, true)
+
+	globalStrategy := ""
+	if globalIPv4Only {
+		globalStrategy = "ipv4_only"
+	}
 
 	return singBoxDNS{
 		Servers:  servers,
 		Rules:    dnsRules,
 		Final:    dnsFinal,
-		Strategy: "ipv4_only",
+		Strategy: globalStrategy,
 	}, nil
 }
 
