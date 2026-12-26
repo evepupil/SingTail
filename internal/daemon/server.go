@@ -181,6 +181,11 @@ func NewServerWithOptions(opts Options) (*Server, error) {
 				Kind: "rollback",
 				Text: err.Error(),
 			})
+		} else if warn := s.transportGuardWarning(); warn != "" {
+			s.ctrl.SetBanner(&contract.BannerNotice{
+				Kind: "rollback",
+				Text: warn,
+			})
 		}
 	}
 
@@ -301,6 +306,27 @@ func (s *Server) applySingBoxRuntimeWithTun(ctx context.Context, exitID string, 
 	})
 }
 
+func (s *Server) transportGuardWarning() string {
+	if s.rt == nil {
+		return ""
+	}
+	return s.rt.TransportGuardWarning()
+}
+
+func (s *Server) syncTransportGuardBanner() {
+	if warn := s.transportGuardWarning(); warn != "" {
+		s.ctrl.SetBanner(&contract.BannerNotice{
+			Kind: "rollback",
+			Text: warn,
+		})
+		return
+	}
+	_, _, _, _, notice := s.ctrl.State()
+	if notice != nil && strings.Contains(notice.Text, "Windows 防火墙") {
+		s.ctrl.ClearBanner()
+	}
+}
+
 func (s *Server) resetClashTotals() {
 	s.clashTotalsMu.Lock()
 	s.trafficTracker.Reset()
@@ -404,7 +430,18 @@ func (s *Server) handleSetTun(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.ctrl.SetTun(req.Enabled)
-		s.ctrl.ClearBanner()
+		if req.Enabled {
+			if warn := s.transportGuardWarning(); warn != "" {
+				s.ctrl.SetBanner(&contract.BannerNotice{
+					Kind: "rollback",
+					Text: warn,
+				})
+			} else {
+				s.ctrl.ClearBanner()
+			}
+		} else {
+			s.ctrl.ClearBanner()
+		}
 		if !req.Enabled {
 			s.ctrl.SetConnections(nil)
 			s.resetClashTotals()
@@ -1048,6 +1085,9 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		tunOn, curMode, curExitID, _, _ := s.ctrl.State()
+		if tunOn {
+			s.syncTransportGuardBanner()
+		}
 		if prev.ExitTransport != normalized.ExitTransport && tunOn && curMode != contract.ModeDirect && normalized.AutoVerifyIP && curExitID != "" {
 			go s.probeAndSavePublicIPAsync(curExitID)
 		}

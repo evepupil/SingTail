@@ -1020,7 +1020,41 @@ func TestExitTransportModesAndTransportGuard(t *testing.T) {
 		t.Fatalf("unexpected darwin pf rules: %+v", darwinCalls)
 	}
 
-	// 4. Verify AllocateEndpointListenPorts skips occupied UDP ports.
+	// 4. Verify Windows Firewall disabled detection (English & Chinese netsh output).
+	winWarnGuard := newTransportGuardForTest("windows", func(_ context.Context, _ string, _ string, args ...string) ([]byte, error) {
+		if strings.Contains(strings.Join(args, " "), "show currentprofile state") {
+			return []byte("Private Profile Settings:\nState OFF\n\nPublic Profile Settings:\nState OFF\n"), nil
+		}
+		return nil, nil
+	}).(transportGuardWarningChecker)
+	if warn := winWarnGuard.CheckWarning(context.Background(), contract.TransportIPv6); !strings.Contains(warn, "Windows 防火墙") || !strings.Contains(warn, "专用、公用") || !strings.Contains(warn, "IPv4") {
+		t.Fatalf("expected IPv6 firewall-off warning for EN output, got %q", warn)
+	}
+	if warn := winWarnGuard.CheckWarning(context.Background(), contract.TransportAuto); warn != "" {
+		t.Fatalf("expected no warning in TransportAuto, got %q", warn)
+	}
+
+	winWarnCN := newTransportGuardForTest("windows", func(_ context.Context, _ string, _ string, args ...string) ([]byte, error) {
+		if strings.Contains(strings.Join(args, " "), "show currentprofile state") {
+			return []byte("专用配置文件设置:\n状态 关闭\n\n公用配置文件设置:\n状态 启用\n"), nil
+		}
+		return nil, nil
+	}).(transportGuardWarningChecker)
+	if warn := winWarnCN.CheckWarning(context.Background(), contract.TransportIPv4); !strings.Contains(warn, "专用") || strings.Contains(warn, "公用") || !strings.Contains(warn, "IPv6") {
+		t.Fatalf("expected IPv4 firewall-off warning for ZH output, got %q", warn)
+	}
+
+	winOnGuard := newTransportGuardForTest("windows", func(_ context.Context, _ string, _ string, args ...string) ([]byte, error) {
+		if strings.Contains(strings.Join(args, " "), "show currentprofile state") {
+			return []byte("Private Profile Settings:\nState ON\n\nPublic Profile Settings:\nState ON\n"), nil
+		}
+		return nil, nil
+	}).(transportGuardWarningChecker)
+	if warn := winOnGuard.CheckWarning(context.Background(), contract.TransportIPv6); warn != "" {
+		t.Fatalf("expected no warning when firewall is ON, got %q", warn)
+	}
+
+	// 5. Verify AllocateEndpointListenPorts skips occupied UDP ports.
 	occupied, err := net.ListenPacket("udp4", ":0")
 	if err == nil {
 		defer occupied.Close()

@@ -35,6 +35,10 @@ type TransportGuard interface {
 	Clear(ctx context.Context) error
 }
 
+type transportGuardWarningChecker interface {
+	CheckWarning(ctx context.Context, mode contract.ExitTransportMode) string
+}
+
 // CommandExecFunc runs a system command with optional stdin and returns combined output.
 type CommandExecFunc func(ctx context.Context, stdin string, name string, args ...string) ([]byte, error)
 
@@ -135,6 +139,83 @@ func (g *systemTransportGuard) Clear(ctx context.Context) error {
 		_, _ = g.execFn(ctx, "", "pfctl", "-a", DarwinTransportPFAnchor, "-F", "rules")
 	}
 	return nil
+}
+
+// CheckWarning inspects whether the OS firewall is active for single-stack Windows transport enforcement
+// and returns a user-facing warning string when the rule cannot take effect.
+func (g *systemTransportGuard) CheckWarning(ctx context.Context, mode contract.ExitTransportMode) string {
+	if g == nil || g.execFn == nil || g.targetGOOS != "windows" {
+		return ""
+	}
+	if mode != contract.TransportIPv6 && mode != contract.TransportIPv4 {
+		return ""
+	}
+	out, err := g.execFn(ctx, "", "netsh", "advfirewall", "show", "currentprofile", "state")
+	if err != nil {
+		return ""
+	}
+	offProfiles := parseWindowsDisabledFirewallProfiles(string(out))
+	if len(offProfiles) == 0 {
+		return ""
+	}
+	return formatWindowsFirewallWarning(mode, offProfiles)
+}
+
+func parseWindowsDisabledFirewallProfiles(output string) []string {
+	var off []string
+	seen := make(map[string]bool, 3)
+	currentProfile := ""
+
+	for _, rawLine := range strings.Split(output, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" {
+			continue
+		}
+		lower := strings.ToLower(line)
+		switch {
+		case strings.Contains(lower, "domain profile") || strings.Contains(line, "域配置文件"):
+			currentProfile = "域"
+			continue
+		case strings.Contains(lower, "private profile") || strings.Contains(line, "专用配置文件"):
+			currentProfile = "专用"
+			continue
+		case strings.Contains(lower, "public profile") || strings.Contains(line, "公用配置文件"):
+			currentProfile = "公用"
+			continue
+		}
+		if currentProfile == "" {
+			continue
+		}
+		if strings.HasPrefix(lower, "state") || strings.HasPrefix(line, "状态") {
+			fields := strings.Fields(line)
+			if len(fields) >= 2 {
+				val := strings.ToLower(fields[len(fields)-1])
+				if val == "off" || val == "关闭" {
+					if !seen[currentProfile] {
+						seen[currentProfile] = true
+						off = append(off, currentProfile)
+					}
+				}
+			}
+			currentProfile = ""
+		}
+	}
+	return off
+}
+
+func formatWindowsFirewallWarning(mode contract.ExitTransportMode, offProfiles []string) string {
+	modeLabel := "「仅 IPv6 传输」"
+	fallbackLabel := "IPv4"
+	if mode == contract.TransportIPv4 {
+		modeLabel = "「仅 IPv4 传输」"
+		fallbackLabel = "IPv6"
+	}
+	return fmt.Sprintf(
+		"检测到 Windows 防火墙当前处于关闭状态（%s），%s拦截规则不会生效，Tailscale 仍可能回退到 %s",
+		strings.Join(offProfiles, "、"),
+		modeLabel,
+		fallbackLabel,
+	)
 }
 
 func buildWindowsFirewallDeleteArgs() []string {

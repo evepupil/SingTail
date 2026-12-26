@@ -89,15 +89,16 @@ type ClashConnectionsSnapshot struct {
 
 // Runtime supervises the managed sing-box child process and Clash API communication.
 type Runtime struct {
-	mu             sync.Mutex
-	clashAPIAddr   string
-	binFinder      func() string
-	transportGuard TransportGuard
-	cmd            *exec.Cmd
-	doneCh         chan struct{}
-	exitMu         sync.Mutex
-	exitErr        error
-	stderrBuf      *tailBuffer
+	mu                    sync.Mutex
+	clashAPIAddr          string
+	binFinder             func() string
+	transportGuard        TransportGuard
+	transportGuardWarning string
+	cmd                   *exec.Cmd
+	doneCh                chan struct{}
+	exitMu                sync.Mutex
+	exitErr               error
+	stderrBuf             *tailBuffer
 }
 
 // NewRuntime creates a Runtime manager bound to clashAPIAddr (defaults to 127.0.0.1:19090).
@@ -163,7 +164,18 @@ func (r *Runtime) Stop() error {
 	return r.stopLocked()
 }
 
+// TransportGuardWarning returns the latest non-fatal transport enforcement warning (e.g. Windows Firewall disabled).
+func (r *Runtime) TransportGuardWarning() string {
+	if r == nil {
+		return ""
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.transportGuardWarning
+}
+
 func (r *Runtime) stopLocked() error {
+	r.transportGuardWarning = ""
 	if r.transportGuard != nil {
 		_ = r.transportGuard.Clear(context.Background())
 	}
@@ -316,6 +328,13 @@ func (r *Runtime) ApplyRuntime(ctx context.Context, req RuntimeApplyRequest) err
 		if err := r.transportGuard.Apply(ctx, binPath, normalizedSettings.ExitTransport, listenPorts); err != nil {
 			return err
 		}
+		if checker, ok := r.transportGuard.(transportGuardWarningChecker); ok {
+			r.transportGuardWarning = checker.CheckWarning(ctx, normalizedSettings.ExitTransport)
+		} else {
+			r.transportGuardWarning = ""
+		}
+	} else {
+		r.transportGuardWarning = ""
 	}
 
 	stderrBuf := newTailBuffer(maxStderrBuffer)
