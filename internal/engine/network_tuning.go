@@ -260,6 +260,14 @@ func parseDNSServerSpec(raw, tag, detour, domainResolver string) (map[string]any
 	if detour != "" {
 		server["detour"] = detour
 	}
+	if scheme == "https" || scheme == "h3" || scheme == "tls" {
+		if sni := tlsServerNameForDNSIP(host); sni != "" {
+			server["tls"] = map[string]any{
+				"enabled":     true,
+				"server_name": sni,
+			}
+		}
+	}
 
 	needsBootstrap := net.ParseIP(host) == nil
 	if needsBootstrap && domainResolver != "" {
@@ -267,6 +275,17 @@ func parseDNSServerSpec(raw, tag, detour, domainResolver string) (map[string]any
 	}
 
 	return server, needsBootstrap, nil
+}
+
+// tlsServerNameForDNSIP returns the certificate hostname for encrypted DNS IP literals
+// whose server TLS certificate omits the IPv6 address from its Subject Alternative Names.
+func tlsServerNameForDNSIP(host string) string {
+	switch strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]")) {
+	case "2400:3200::1", "2400:3200:baba::1":
+		return "dns.alidns.com"
+	default:
+		return ""
+	}
 }
 
 func buildDNSConfig(

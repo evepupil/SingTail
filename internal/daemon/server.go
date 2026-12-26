@@ -31,7 +31,7 @@ import (
 
 const (
 	// DaemonBuildTag identifies the active daemon feature generation for desktop mismatch detection.
-	DaemonBuildTag = "20261226-exit-transport-ipv6"
+	DaemonBuildTag = "20261226-ipv6-dns-sni-fix"
 
 	defaultDataDir     = "./data"
 	defaultMixedProxy  = engine.DefaultMixedProxy
@@ -350,8 +350,11 @@ func (s *Server) handleSetTun(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if s.rt == nil || !s.rt.IsRunning() {
-			if extPath := findExternalSingBoxProcess(); extPath != "" {
-				msg := fmt.Sprintf("检测到系统中已有外部 sing-box 正在运行（%s），请先停止旧进程再开启 TUN", extPath)
+			if conflictPath, isOwnOrphan := findConflictingSingBoxProcess(); conflictPath != "" {
+				msg := fmt.Sprintf("检测到系统中已有外部 sing-box 正在运行（%s），请先停止旧进程再开启 TUN", conflictPath)
+				if isOwnOrphan {
+					msg = fmt.Sprintf("检测到上一次残留的 sing-box 内核仍在运行（%s），请先结束旧进程再开启 TUN", conflictPath)
+				}
 				s.ctrl.SetBanner(&contract.BannerNotice{Kind: "rollback", Text: msg})
 				writeJSONError(w, http.StatusConflict, msg)
 				return
@@ -1400,27 +1403,29 @@ func resolveNodeIDForOrg(orgID string, active contract.ExitNode, nodes []contrac
 	return ""
 }
 
-func findExternalSingBoxProcess() string {
+func findConflictingSingBoxProcess() (string, bool) {
 	apps, err := syswin.ListRunningApps()
 	if err != nil || len(apps) == 0 {
-		return ""
+		return "", false
 	}
-	ownBin := strings.ToLower(filepath.Clean(engine.FindSingBoxBinary()))
+	return matchConflictingSingBoxProcess(apps, engine.FindSingBoxBinary())
+}
+
+func matchConflictingSingBoxProcess(apps []contract.RunningApp, ownBin string) (string, bool) {
+	cleanOwn := strings.ToLower(filepath.Clean(strings.TrimSpace(ownBin)))
 	for _, app := range apps {
 		name := strings.ToLower(strings.TrimSpace(app.Process))
 		if name != "sing-box.exe" && name != "sing-box" {
 			continue
 		}
 		cleanPath := filepath.Clean(strings.TrimSpace(app.Path))
-		if ownBin != "" && cleanPath != "." && strings.EqualFold(cleanPath, ownBin) {
-			continue
-		}
+		isOwn := cleanOwn != "" && cleanOwn != "." && cleanPath != "." && strings.EqualFold(cleanPath, cleanOwn)
 		if cleanPath != "" && cleanPath != "." {
-			return cleanPath
+			return cleanPath, isOwn
 		}
-		return app.Process
+		return app.Process, isOwn
 	}
-	return ""
+	return "", false
 }
 
 func hasAnyOnlineNode(orgs []contract.Organization, nodes []contract.ExitNode) bool {

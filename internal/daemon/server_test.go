@@ -610,3 +610,20 @@ func TestDaemonUpdateNetworkTuningSettingsAndValidation(t *testing.T) {
 		t.Fatalf("partial settings update clobbered existing fields: %+v", partial.Settings)
 	}
 }
+
+func TestMatchConflictingSingBoxProcess(t *testing.T) {
+	ownBin := `C:\Program Files\SingTail\bin\sing-box.exe`
+	extBin := `C:\OtherApp\sing-box.exe`
+
+	if p, own := matchConflictingSingBoxProcess([]contract.RunningApp{{Process: "chrome.exe", Path: `C:\Chrome\chrome.exe`}}, ownBin); p != "" || own {
+		t.Fatalf("expected no conflict, got path=%q own=%v", p, own)
+	}
+
+	if p, own := matchConflictingSingBoxProcess([]contract.RunningApp{{Process: "sing-box.exe", Path: ownBin}}, ownBin); p == "" || !own {
+		t.Fatalf("expected same-binary orphan conflict, got path=%q own=%v", p, own)
+	}
+
+	if p, own := matchConflictingSingBoxProcess([]contract.RunningApp{{Process: "sing-box.exe", Path: extBin}}, ownBin); p != extBin || own {
+		t.Fatalf("expected external binary conflict, got path=%q own=%v", p, own)
+	}
+}

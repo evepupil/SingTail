@@ -61,3 +61,4 @@ GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./cmd/singtail-service
 | 2026-12-01 | `PUT /api/settings` 支持以现存配置合并、完整网络调优参数校验、仅在运行期网络参数变化时加锁重载内核并在失败时自动回滚旧设置。 |
 | 2026-12-10 | 切换分流模式接口增加内核真实生效校验，热切换未生效时自动触发配置重载并支持失败回滚。 |
 | 2026-12-26 | `PUT /api/settings` 支持 `exitTransport` 与 `directIpv6Enabled` 变更热重载及出口公网 IP 异步复测；桌面托盘右键菜单同步新增 `出口传输：双栈 / 仅 IPv6 / 仅 IPv4` 快捷切换。 |
+| 2026-12-26 | 修复未运行受管内核时跳过同目录残留 `sing-box.exe` 导致双内核冲突的隐患，区分提示残留内核与外部内核。 |

@@ -932,6 +932,10 @@ func TestExitTransportModesAndTransportGuard(t *testing.T) {
 	if cnSrv["server"] != "2400:3200::1" || cnSrv["type"] != "https" {
 		t.Fatalf("expected AliDNS IPv6 DoH upgrade in TransportIPv6, got %+v", cnSrv)
 	}
+	cnTLS, ok := cnSrv["tls"].(map[string]any)
+	if !ok || cnTLS["enabled"] != true || cnTLS["server_name"] != "dns.alidns.com" {
+		t.Fatalf("expected AliDNS IPv6 DoH TLS SNI dns.alidns.com, got %+v", cnSrv["tls"])
+	}
 	epV6 := docV6["endpoints"].([]any)[0].(map[string]any)
 	if int(epV6["listen_port"].(float64)) != 41699 {
 		t.Fatalf("expected custom endpoint listen_port 41699, got %v", epV6["listen_port"])
