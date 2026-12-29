@@ -24,6 +24,35 @@ const (
 	ProxyModeMixed ProxyMode = "mixed"
 )
 
+type ExitSource string
+
+const (
+	ExitSourceTailscale ExitSource = "tailscale"
+	ExitSourceCFRelay   ExitSource = "cf-relay"
+)
+
+type CFProtocol string
+
+const (
+	CFProtocolVLESS  CFProtocol = "vless"
+	CFProtocolTrojan CFProtocol = "trojan"
+)
+
+type CFTransport string
+
+const (
+	CFTransportWS          CFTransport = "ws"
+	CFTransportHTTPUpgrade CFTransport = "httpupgrade"
+)
+
+type CFPreferredStack string
+
+const (
+	CFStackAuto CFPreferredStack = "auto"
+	CFStackIPv4 CFPreferredStack = "ipv4"
+	CFStackIPv6 CFPreferredStack = "ipv6"
+)
+
 type RuleAction string
 
 const (
@@ -66,21 +95,63 @@ type Organization struct {
 	LastSync         string `json:"lastSync"`
 }
 
-// ExitNode represents a Tailscale peer offering exit node capability.
+// ExitNode represents a unified exit node (either a Tailscale peer or a built-in Cloudflare relay).
 type ExitNode struct {
-	ID          string `json:"id"`
-	OrgID       string `json:"orgId"`
-	OrgName     string `json:"orgName"`
-	Hostname    string `json:"hostname"`
-	Label       string `json:"label"`
-	TailscaleIP string `json:"tailscaleIp"`
-	PublicIP    string `json:"publicIp"`
-	Region      string `json:"region"`
-	RelayMode   string `json:"relayMode"`
-	LatencyMs   int    `json:"latencyMs"`
-	Online      bool   `json:"online"`
-	Healthy     bool   `json:"healthy"`
-	IPv6Capable bool   `json:"ipv6Capable,omitempty"`
+	ID          string     `json:"id"`
+	Source      ExitSource `json:"source,omitempty"`
+	CFRelayID   string     `json:"cfRelayId,omitempty"`
+	OrgID       string     `json:"orgId"`
+	OrgName     string     `json:"orgName"`
+	Hostname    string     `json:"hostname"`
+	Label       string     `json:"label"`
+	TailscaleIP string     `json:"tailscaleIp"`
+	Endpoint    string     `json:"endpoint,omitempty"`
+	PublicIP    string     `json:"publicIp"`
+	Region      string     `json:"region"`
+	RelayMode   string     `json:"relayMode"`
+	LatencyMs   int        `json:"latencyMs"`
+	SpeedMBps   float64    `json:"speedMbps,omitempty"`
+	Online      bool       `json:"online"`
+	Healthy     bool       `json:"healthy"`
+	IPv6Capable bool       `json:"ipv6Capable,omitempty"`
+}
+
+// CFRelayNode stores a built-in Cloudflare CDN relay exit (VLESS/Trojan + WS/HTTPUpgrade + TLS)
+// with dual-stack IPv4/IPv6 preferred endpoints and cross-platform export compatibility.
+type CFRelayNode struct {
+	ID              string           `json:"id"`
+	Name            string           `json:"name"`
+	Protocol        CFProtocol       `json:"protocol"`
+	Transport       CFTransport      `json:"transport"`
+	ServerName      string           `json:"serverName"`
+	Host            string           `json:"host,omitempty"`
+	Port            int              `json:"port"`
+	Path            string           `json:"path"`
+	UUID            string           `json:"uuid,omitempty"`
+	Password        string           `json:"password,omitempty"`
+	Fingerprint     string           `json:"fingerprint,omitempty"`
+	Insecure        bool             `json:"insecure,omitempty"`
+	ALPN            []string         `json:"alpn,omitempty"`
+	PreferredIPv4   string           `json:"preferredIpv4,omitempty"`
+	PreferredIPv6   string           `json:"preferredIpv6,omitempty"`
+	PreferredStack  CFPreferredStack `json:"preferredStack,omitempty"`
+	OptimizeSource  string           `json:"optimizeSource,omitempty"`
+	Enabled         bool             `json:"enabled"`
+	PublicIP        string           `json:"publicIp,omitempty"`
+	Colo            string           `json:"colo,omitempty"`
+	LatencyMs       int              `json:"latencyMs,omitempty"`
+	SpeedMBps       float64          `json:"speedMbps,omitempty"`
+	LastOptimizedAt string           `json:"lastOptimizedAt,omitempty"`
+}
+
+// Clone returns a deep copy of CFRelayNode with an independent ALPN slice.
+func (n CFRelayNode) Clone() CFRelayNode {
+	if len(n.ALPN) > 0 {
+		cp := make([]string, len(n.ALPN))
+		copy(cp, n.ALPN)
+		n.ALPN = cp
+	}
+	return n
 }
 
 // OrgLoginSession tracks an interactive tsnet OAuth login in progress.
@@ -191,6 +262,7 @@ type SystemSettings struct {
 	CnDNSServer          string            `json:"cnDnsServer"`
 	ProxyDNSServer       string            `json:"proxyDnsServer"`
 	BlockVideoP2P        bool              `json:"blockVideoP2p"`
+	CFOptimizeSourceURL  string            `json:"cfOptimizeSourceUrl,omitempty"`
 }
 
 // DefaultSystemSettings returns the recommended baseline SystemSettings optimized for weak networks and nested routers.
@@ -243,6 +315,7 @@ type DashboardSnapshot struct {
 	VerifyingExitID string           `json:"verifyingExitId,omitempty"`
 	BannerNotice    *BannerNotice    `json:"bannerNotice,omitempty"`
 	Orgs            []Organization   `json:"orgs"`
+	CFRelays        []CFRelayNode    `json:"cfRelays"`
 	ExitNodes       []ExitNode       `json:"exitNodes"`
 	Rules           []Rule           `json:"rules"`
 	Providers       []RuleProvider   `json:"providers"`
@@ -338,4 +411,78 @@ type AddOrgRequest struct {
 	NodeHostname string `json:"nodeHostname"`
 	PublicIP     string `json:"publicIp"`
 	Region       string `json:"region"`
+}
+
+// CF Relay API DTOs
+
+type ImportCFRelaysRequest struct {
+	RawText string `json:"rawText"`
+}
+
+type ImportCFRelaysResponse struct {
+	Imported int               `json:"imported"`
+	Nodes    []CFRelayNode     `json:"nodes"`
+	Snapshot DashboardSnapshot `json:"snapshot"`
+}
+
+type ExportCFRelaysRequest struct {
+	NodeID  string `json:"nodeId,omitempty"`
+	Format  string `json:"format"`  // "clash" | "uri" | "singbox"
+	Variant string `json:"variant"` // "active" | "ipv4" | "ipv6" | "dual"
+}
+
+type ExportCFRelaysResponse struct {
+	Format   string `json:"format"`
+	Variant  string `json:"variant"`
+	Filename string `json:"filename"`
+	Content  string `json:"content"`
+	Count    int    `json:"count"`
+}
+
+type CFOptimizePreset struct {
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	Kind         string `json:"kind"` // "official" | "domains" | "api" | "domain_direct"
+	Value        string `json:"value"`
+	Description  string `json:"description"`
+	SupportsIPv4 bool   `json:"supportsIpv4"`
+	SupportsIPv6 bool   `json:"supportsIpv6"`
+}
+
+type CFOptimizeRequest struct {
+	NodeID           string           `json:"nodeId,omitempty"`
+	TargetStack      CFPreferredStack `json:"targetStack,omitempty"` // "auto" | "ipv4" | "ipv6"
+	SourceMode       string           `json:"sourceMode,omitempty"`  // "official" | "domains" | "online" | "custom"
+	SourceURL        string           `json:"sourceUrl,omitempty"`
+	CustomCandidates string           `json:"customCandidates,omitempty"`
+	ServerName       string           `json:"serverName,omitempty"`
+	Port             int              `json:"port,omitempty"`
+	ApplyBest        bool             `json:"applyBest,omitempty"`
+	SampleCount      int              `json:"sampleCount,omitempty"`
+	SpeedTestCount   int              `json:"speedTestCount,omitempty"`
+}
+
+type CFOptimizeCandidate struct {
+	Address     string  `json:"address"`
+	Family      string  `json:"family"` // "ipv4" | "ipv6"
+	Port        int     `json:"port"`
+	LatencyMs   int     `json:"latencyMs"`
+	SpeedMBps   float64 `json:"speedMbps"`
+	Colo        string  `json:"colo,omitempty"`
+	ColoName    string  `json:"coloName,omitempty"`
+	Source      string  `json:"source,omitempty"`
+	SNIVerified bool    `json:"sniVerified"`
+	Score       float64 `json:"score"`
+}
+
+type CFOptimizeResponse struct {
+	Candidates    []CFOptimizeCandidate `json:"candidates"`
+	BestIPv4      *CFOptimizeCandidate  `json:"bestIpv4,omitempty"`
+	BestIPv6      *CFOptimizeCandidate  `json:"bestIpv6,omitempty"`
+	AppliedNodeID string                `json:"appliedNodeId,omitempty"`
+	SourceSummary string                `json:"sourceSummary"`
+	Warning       string                `json:"warning,omitempty"`
+	TestedCount   int                   `json:"testedCount"`
+	DurationMs    int64                 `json:"durationMs"`
+	Snapshot      *DashboardSnapshot    `json:"snapshot,omitempty"`
 }

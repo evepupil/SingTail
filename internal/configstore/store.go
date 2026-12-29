@@ -21,6 +21,7 @@ type PersistedState struct {
 	RoutingMode  contract.RoutingMode    `json:"routingMode"`
 	ActiveExitID string                  `json:"activeExitId"`
 	Orgs         []contract.Organization `json:"orgs"`
+	CFRelays     []contract.CFRelayNode  `json:"cfRelays"`
 	ExitNodes    []contract.ExitNode     `json:"exitNodes"`
 	CustomRules  []contract.Rule         `json:"customRules"`
 	Providers    []contract.RuleProvider `json:"providers"`
@@ -43,6 +44,7 @@ func defaultState() PersistedState {
 		TunEnabled:  false,
 		RoutingMode: contract.ModeRule,
 		Orgs:        make([]contract.Organization, 0),
+		CFRelays:    make([]contract.CFRelayNode, 0),
 		ExitNodes:   make([]contract.ExitNode, 0),
 		CustomRules: make([]contract.Rule, 0),
 		Providers:   make([]contract.RuleProvider, 0),
@@ -53,6 +55,9 @@ func defaultState() PersistedState {
 func normalizeSlices(st *PersistedState) {
 	if st.Orgs == nil {
 		st.Orgs = make([]contract.Organization, 0)
+	}
+	if st.CFRelays == nil {
+		st.CFRelays = make([]contract.CFRelayNode, 0)
 	}
 	if st.ExitNodes == nil {
 		st.ExitNodes = make([]contract.ExitNode, 0)
