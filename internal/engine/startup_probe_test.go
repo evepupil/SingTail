@@ -181,3 +181,43 @@ func TestVerifyClashModeDetectsSilentIgnore(t *testing.T) {
 		t.Fatalf("expected verifyClashMode success after mode switched to Rule, got %v", err)
 	}
 }
+
+func TestMeasureClashEndpointDelay(t *testing.T) {
+	var seenURLs []string
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/proxies/ep-org-tailnet-2/delay" {
+			t.Errorf("unexpected delay path: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		target := r.URL.Query().Get("url")
+		seenURLs = append(seenURLs, target)
+		if len(seenURLs) == 1 {
+			w.WriteHeader(http.StatusGatewayTimeout)
+			return
+		}
+		_, _ = w.Write([]byte(`{"delay":142}`))
+	}))
+	defer api.Close()
+
+	delay, err := measureClashEndpointDelay(
+		context.Background(),
+		api.Client(),
+		api.URL,
+		"org-tailnet-2",
+		[]string{"http://first.invalid/204", "http://second.invalid/204"},
+	)
+	if err != nil {
+		t.Fatalf("expected fallback probe URL to succeed, got err=%v", err)
+	}
+	if delay != 142 {
+		t.Fatalf("expected delay 142ms, got %d", delay)
+	}
+	if len(seenURLs) != 2 || seenURLs[0] != "http://first.invalid/204" || seenURLs[1] != "http://second.invalid/204" {
+		t.Fatalf("unexpected probe URL sequence: %v", seenURLs)
+	}
+
+	if _, err := measureClashEndpointDelay(context.Background(), api.Client(), api.URL, "", nil); err == nil {
+		t.Fatal("expected error for empty orgID")
+	}
+}

@@ -247,6 +247,51 @@ func (c *Coordinator) UpdateNodePublicIP(nodeID, publicIP string) {
 	}
 }
 
+// UpdateNodeLatency updates the measured round-trip latency (in milliseconds) for an exit node.
+func (c *Coordinator) UpdateNodeLatency(nodeID string, latencyMs int) {
+	target := strings.TrimSpace(nodeID)
+	if target == "" || latencyMs <= 0 {
+		return
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for i := range c.nodes {
+		if c.nodes[i].ID == target {
+			c.nodes[i].LatencyMs = latencyMs
+			return
+		}
+	}
+}
+
+// ProbeAllOrgsFromTsnet refreshes real Tailscale direct/relay status and DISCO latency
+// across every organization whose local tsnet state file exists.
+// Callers must ensure no sing-box process holds the state directory lock.
+func (c *Coordinator) ProbeAllOrgsFromTsnet(ctx context.Context) (bool, []contract.ExitNode) {
+	if ctx != nil && ctx.Err() != nil {
+		return false, c.ListExitNodes()
+	}
+
+	orgs := c.ListOrgs()
+	updated := false
+	for _, org := range orgs {
+		if ctx != nil && ctx.Err() != nil {
+			break
+		}
+		stateDir := strings.TrimSpace(org.StateDir)
+		if stateDir == "" {
+			stateDir = filepath.Join(c.stateRoot, "ts-state-"+org.ID)
+		}
+		if !hasAuthenticatedStateFile(stateDir) {
+			continue
+		}
+		if _, err := c.RefreshOrgFromTsnet(ctx, org.ID); err == nil {
+			updated = true
+		}
+	}
+	return updated, c.ListExitNodes()
+}
+
 // AddOrg registers a new Tailscale organization with an isolated state directory
 // and prepends its primary exit node to the exit node list.
 func (c *Coordinator) AddOrg(req contract.AddOrgRequest) (contract.Organization, contract.ExitNode, error) {

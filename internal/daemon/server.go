@@ -31,7 +31,7 @@ import (
 
 const (
 	// DaemonBuildTag identifies the active daemon feature generation for desktop mismatch detection.
-	DaemonBuildTag = "20261226-ipv6-dns-sni-fix"
+	DaemonBuildTag = "20261229-disco-relay-probe"
 
 	defaultDataDir     = "./data"
 	defaultMixedProxy  = engine.DefaultMixedProxy
@@ -69,6 +69,7 @@ type Server struct {
 	ctrl         *engine.Controller
 	rt           *engine.Runtime
 	clashSampler *engine.ClashSampler
+	delayProbeFn func(ctx context.Context, orgID string) (int, error)
 
 	mux        *http.ServeMux
 	httpClient *http.Client
@@ -568,7 +569,45 @@ func (s *Server) handleSwitchExit(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handlePingExits(w http.ResponseWriter, r *http.Request) {
-	s.tailnet.PingNodes(r.Context())
+	if s.demoMode {
+		s.tailnet.PingNodes(r.Context())
+		s.writeSnapshot(w, contract.PeriodLive)
+		return
+	}
+
+	_, _, activeExitID, _, _ := s.ctrl.State()
+
+	// Plan B (non-disruptive ping): when sing-box is running, measure only the active exit endpoint
+	// through Clash API without stopping or restarting the core.
+	if s.delayProbeFn != nil || (s.shouldManageSingBox() && s.rt != nil && s.rt.IsRunning()) {
+		nodes := s.tailnet.ListExitNodes()
+		if activeNode, ok := findExitNodeByID(nodes, activeExitID); ok && activeNode.Online && strings.TrimSpace(activeNode.OrgID) != "" {
+			probeFn := s.delayProbeFn
+			if probeFn == nil {
+				probeFn = s.rt.MeasureEndpointDelay
+			}
+			pingCtx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
+			delayMs, err := probeFn(pingCtx, activeNode.OrgID)
+			cancel()
+			if err == nil && delayMs > 0 {
+				s.tailnet.UpdateNodeLatency(activeNode.ID, delayMs)
+				_ = s.saveState()
+			}
+		}
+		s.writeSnapshot(w, contract.PeriodLive)
+		return
+	}
+
+	// When TUN/core is stopped, state directories are unlocked: run real DISCO hole-punch probes
+	// to refresh both direct/relay status and accurate latency across all authenticated organizations.
+	if s.tunMu.TryLock() {
+		defer s.tunMu.Unlock()
+		if s.rt == nil || !s.rt.IsRunning() {
+			if updated, _ := s.tailnet.ProbeAllOrgsFromTsnet(r.Context()); updated {
+				_ = s.saveState()
+			}
+		}
+	}
 	s.writeSnapshot(w, contract.PeriodLive)
 }
 
@@ -998,6 +1037,9 @@ func (s *Server) handleSyncOrg(w http.ResponseWriter, r *http.Request) {
 			orgIDs = append(orgIDs, org.ID)
 		}
 	}
+
+	s.tunMu.Lock()
+	defer s.tunMu.Unlock()
 
 	tunEnabled, _, _, _, _ := s.ctrl.State()
 	wasRunning := s.shouldManageSingBox() && s.rt != nil && s.rt.IsRunning()

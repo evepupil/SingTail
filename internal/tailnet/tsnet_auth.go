@@ -24,8 +24,8 @@ import (
 
 const (
 	loginSessionTimeout = 5 * time.Minute
-	importStateTimeout  = 15 * time.Second
-	refreshTsnetTimeout = 12 * time.Second
+	importStateTimeout  = 20 * time.Second
+	refreshTsnetTimeout = 20 * time.Second
 	errNotAuthenticated = "该目录尚未完成 Tailscale 登录授权"
 )
 
@@ -120,7 +120,7 @@ func (c *Coordinator) ImportStateDir(ctx context.Context, req contract.ImportOrg
 	importCtx, cancel := context.WithTimeout(nonNilContext(ctx), importStateTimeout)
 	defer cancel()
 
-	st, org, nodes, err := readRunningStatusAndProbe(importCtx, destDir, "", "", req.Alias, orgID, errNotAuthenticated)
+	st, org, nodes, _, err := readRunningStatusAndProbe(importCtx, destDir, "", "", req.Alias, orgID, errNotAuthenticated, nil)
 	if err != nil {
 		_ = os.RemoveAll(destDir)
 		return contract.Organization{}, nil, err
@@ -155,6 +155,16 @@ func (c *Coordinator) RefreshOrgFromTsnet(ctx context.Context, orgID string) ([]
 			break
 		}
 	}
+	knownPublicIPs := make(map[string]string)
+	for _, n := range c.nodes {
+		if n.OrgID != target || strings.TrimSpace(n.PublicIP) == "" {
+			continue
+		}
+		knownPublicIPs[n.ID] = strings.TrimSpace(n.PublicIP)
+		if tsIP := strings.TrimSpace(n.TailscaleIP); tsIP != "" {
+			knownPublicIPs[tsIP] = strings.TrimSpace(n.PublicIP)
+		}
+	}
 	c.mu.RUnlock()
 
 	if !found {
@@ -179,7 +189,7 @@ func (c *Coordinator) RefreshOrgFromTsnet(ctx context.Context, orgID string) ([]
 	defer cancel()
 
 	preferredHost := strings.TrimSpace(org.NodeHostname)
-	_, refreshedOrg, newNodes, err := readRunningStatusAndProbe(refreshCtx, stateDir, org.ControlURL, preferredHost, org.Name, org.ID, errNotAuthenticated)
+	_, refreshedOrg, newNodes, probedRelay, err := readRunningStatusAndProbe(refreshCtx, stateDir, org.ControlURL, preferredHost, org.Name, org.ID, errNotAuthenticated, knownPublicIPs)
 	if err != nil {
 		return nil, err
 	}
@@ -218,15 +228,7 @@ func (c *Coordinator) RefreshOrgFromTsnet(ctx context.Context, orgID string) ([]
 			prev, ok = oldByTSIP[newNodes[i].TailscaleIP]
 		}
 		if ok {
-			if prev.PublicIP != "" {
-				newNodes[i].PublicIP = prev.PublicIP
-			}
-			if prev.LatencyMs > 0 {
-				newNodes[i].LatencyMs = prev.LatencyMs
-			}
-			if !newNodes[i].IPv6Capable && prev.IPv6Capable {
-				newNodes[i].IPv6Capable = true
-			}
+			newNodes[i] = applyProbedNodeMetrics(prev, newNodes[i], probedRelay[newNodes[i].ID])
 		}
 	}
 
@@ -295,7 +297,7 @@ func (c *Coordinator) runLoginFlow(sessionID, orgID, stateDir, hostname string, 
 		if err != nil {
 			if st, stErr := lc.Status(watchCtx); stErr == nil && st != nil && st.BackendState == "Running" {
 				org, nodes := extractOrgAndNodesFromStatus(orgID, stateDir, req.Alias, req.ControlURL, st)
-				probeExitNodesViaTsnet(watchCtx, srv, lc, st, nodes)
+				_ = enrichExitNodesFromTsnet(watchCtx, srv, lc, st, nodes, nil)
 				_ = watcher.Close()
 				closeServer()
 				c.completeLoginSession(sessionID, org, nodes)
@@ -318,7 +320,7 @@ func (c *Coordinator) runLoginFlow(sessionID, orgID, stateDir, hostname string, 
 			}
 			if st.BackendState == "Running" {
 				org, nodes := extractOrgAndNodesFromStatus(orgID, stateDir, req.Alias, req.ControlURL, st)
-				probeExitNodesViaTsnet(watchCtx, srv, lc, st, nodes)
+				_ = enrichExitNodesFromTsnet(watchCtx, srv, lc, st, nodes, nil)
 				_ = watcher.Close()
 				closeServer()
 				c.completeLoginSession(sessionID, org, nodes)
@@ -380,7 +382,11 @@ func (c *Coordinator) failLoginSession(sessionID string, err error) {
 	c.sessions[sessionID] = sess
 }
 
-func readRunningStatusAndProbe(ctx context.Context, stateDir, controlURL, hostname, alias, orgID, unauthMsg string) (*ipnstate.Status, contract.Organization, []contract.ExitNode, error) {
+func readRunningStatusAndProbe(
+	ctx context.Context,
+	stateDir, controlURL, hostname, alias, orgID, unauthMsg string,
+	knownPublicIPs map[string]string,
+) (*ipnstate.Status, contract.Organization, []contract.ExitNode, map[string]bool, error) {
 	srv := &tsnet.Server{
 		Dir:        stateDir,
 		Hostname:   hostname,
@@ -390,18 +396,18 @@ func readRunningStatusAndProbe(ctx context.Context, stateDir, controlURL, hostna
 	}
 	if err := srv.Start(); err != nil {
 		_ = srv.Close()
-		return nil, contract.Organization{}, nil, fmt.Errorf("启动 tsnet 实例失败: %w", err)
+		return nil, contract.Organization{}, nil, nil, fmt.Errorf("启动 tsnet 实例失败: %w", err)
 	}
 	defer func() { _ = srv.Close() }()
 
 	lc, err := srv.LocalClient()
 	if err != nil {
-		return nil, contract.Organization{}, nil, fmt.Errorf("获取 tsnet LocalClient 失败: %w", err)
+		return nil, contract.Organization{}, nil, nil, fmt.Errorf("获取 tsnet LocalClient 失败: %w", err)
 	}
 
 	watcher, err := lc.WatchIPNBus(ctx, ipn.NotifyInitialState)
 	if err != nil {
-		return nil, contract.Organization{}, nil, fmt.Errorf("监听 tsnet 状态失败: %w", err)
+		return nil, contract.Organization{}, nil, nil, fmt.Errorf("监听 tsnet 状态失败: %w", err)
 	}
 	defer func() { _ = watcher.Close() }()
 
@@ -410,30 +416,30 @@ func readRunningStatusAndProbe(ctx context.Context, stateDir, controlURL, hostna
 		if err != nil {
 			if st, stErr := lc.Status(ctx); stErr == nil && st != nil && st.BackendState == "Running" {
 				org, nodes := extractOrgAndNodesFromStatus(orgID, stateDir, alias, controlURL, st)
-				probeExitNodesViaTsnet(ctx, srv, lc, st, nodes)
-				return st, org, nodes, nil
+				probedRelay := enrichExitNodesFromTsnet(ctx, srv, lc, st, nodes, knownPublicIPs)
+				return st, org, nodes, probedRelay, nil
 			}
 			if ctx.Err() != nil {
-				return nil, contract.Organization{}, nil, errors.New(unauthMsg)
+				return nil, contract.Organization{}, nil, nil, errors.New(unauthMsg)
 			}
-			return nil, contract.Organization{}, nil, fmt.Errorf("读取 tsnet 状态失败: %w", err)
+			return nil, contract.Organization{}, nil, nil, fmt.Errorf("读取 tsnet 状态失败: %w", err)
 		}
 
 		if st, stErr := lc.Status(ctx); stErr == nil && st != nil {
 			switch st.BackendState {
 			case "Running":
 				org, nodes := extractOrgAndNodesFromStatus(orgID, stateDir, alias, controlURL, st)
-				probeExitNodesViaTsnet(ctx, srv, lc, st, nodes)
-				return st, org, nodes, nil
+				probedRelay := enrichExitNodesFromTsnet(ctx, srv, lc, st, nodes, knownPublicIPs)
+				return st, org, nodes, probedRelay, nil
 			case "NeedsLogin", "NeedsMachineAuth", "Stopped":
-				return nil, contract.Organization{}, nil, errors.New(unauthMsg)
+				return nil, contract.Organization{}, nil, nil, errors.New(unauthMsg)
 			}
 		}
 
 		if n.State != nil {
 			switch *n.State {
 			case ipn.NeedsLogin, ipn.NeedsMachineAuth, ipn.Stopped:
-				return nil, contract.Organization{}, nil, errors.New(unauthMsg)
+				return nil, contract.Organization{}, nil, nil, errors.New(unauthMsg)
 			}
 		}
 	}

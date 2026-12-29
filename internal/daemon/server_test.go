@@ -627,3 +627,49 @@ func TestMatchConflictingSingBoxProcess(t *testing.T) {
 		t.Fatalf("expected external binary conflict, got path=%q own=%v", p, own)
 	}
 }
+
+func TestDaemonNonDisruptivePingPlanB(t *testing.T) {
+	dataDir := t.TempDir()
+	srv, err := NewServer(dataDir, nil, false)
+	if err != nil {
+		t.Fatalf("NewServer failed: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	added := decodeSnapshot(t, doReq(t, srv, http.MethodPost, "/api/orgs", contract.AddOrgRequest{
+		Name:         "Tokyo Org",
+		Account:      "ops@tokyo.example",
+		NodeHostname: "sub2api-prod",
+		PublicIP:     "141.11.138.251",
+		Region:       "TOK",
+	}))
+	if len(added.ExitNodes) != 1 {
+		t.Fatalf("expected 1 exit node, got %d", len(added.ExitNodes))
+	}
+	orgID := added.Orgs[0].ID
+	exitID := added.ExitNodes[0].ID
+
+	// Inject active-endpoint delay prober (Plan B: live core path without restarting sing-box).
+	var probedOrg string
+	srv.delayProbeFn = func(_ context.Context, targetOrg string) (int, error) {
+		probedOrg = targetOrg
+		return 136, nil
+	}
+
+	snap := decodeSnapshot(t, doReq(t, srv, http.MethodPost, "/api/exit/ping", map[string]any{}))
+	if probedOrg != orgID {
+		t.Fatalf("expected active org %q to be measured, got %q", orgID, probedOrg)
+	}
+	if len(snap.ExitNodes) != 1 || snap.ExitNodes[0].ID != exitID || snap.ExitNodes[0].LatencyMs != 136 {
+		t.Fatalf("expected active exit latency updated to 136ms, got %+v", snap.ExitNodes)
+	}
+
+	// Verify updated latency was persisted to state.json.
+	rawState, err := os.ReadFile(filepath.Join(dataDir, "state.json"))
+	if err != nil {
+		t.Fatalf("read persisted state.json: %v", err)
+	}
+	if !strings.Contains(string(rawState), `"latencyMs": 136`) {
+		t.Fatalf("expected persisted state.json to contain latencyMs 136, got: %s", string(rawState))
+	}
+}

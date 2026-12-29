@@ -553,6 +553,73 @@ func sendClashJSON(ctx context.Context, method, endpoint string, payload []byte)
 	return nil
 }
 
+var clashDelayProbeURLs = [...]string{
+	"http://www.gstatic.com/generate_204",
+	"http://cp.cloudflare.com/generate_204",
+}
+
+const clashDelayTimeout = 4 * time.Second
+
+// MeasureEndpointDelay queries the live Clash API to measure round-trip latency through an
+// organization's active Tailscale endpoint without restarting sing-box or disrupting traffic.
+func (r *Runtime) MeasureEndpointDelay(ctx context.Context, orgID string) (int, error) {
+	if r == nil || !r.IsRunning() {
+		return 0, errors.New("网络内核未运行")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	client := &http.Client{Timeout: clashDelayTimeout + time.Second}
+	return measureClashEndpointDelay(ctx, client, buildClashBaseURL(r.ClashAPIAddr()), orgID, clashDelayProbeURLs[:])
+}
+
+func measureClashEndpointDelay(
+	ctx context.Context,
+	client *http.Client,
+	clashBaseURL string,
+	orgID string,
+	probeURLs []string,
+) (int, error) {
+	cleanOrg := strings.TrimSpace(orgID)
+	if cleanOrg == "" {
+		return 0, errors.New("组织 ID 不能为空")
+	}
+	if client == nil {
+		client = &http.Client{Timeout: clashDelayTimeout + time.Second}
+	}
+	if len(probeURLs) == 0 {
+		probeURLs = clashDelayProbeURLs[:]
+	}
+
+	epTag := "ep-" + cleanOrg
+	endpointPath := strings.TrimRight(clashBaseURL, "/") + "/proxies/" + url.PathEscape(epTag) + "/delay"
+
+	var lastErr error
+	for _, targetURL := range probeURLs {
+		if ctx != nil && ctx.Err() != nil {
+			return 0, ctx.Err()
+		}
+		query := url.Values{
+			"timeout": {strconv.FormatInt(clashDelayTimeout.Milliseconds(), 10)},
+			"url":     {targetURL},
+		}
+		reqCtx, cancel := context.WithTimeout(ctx, clashDelayTimeout+500*time.Millisecond)
+		var result struct {
+			Delay int `json:"delay"`
+		}
+		ok := readClashProbeJSON(reqCtx, client, endpointPath+"?"+query.Encode(), &result)
+		cancel()
+		if ok && result.Delay > 0 {
+			return result.Delay, nil
+		}
+		lastErr = fmt.Errorf("测速地址 %s 无响应", targetURL)
+	}
+	if lastErr == nil {
+		lastErr = errors.New("出口测速失败")
+	}
+	return 0, lastErr
+}
+
 // IsExitRouteActive verifies that Clash mode is not Direct and the default exit selector points to an endpoint.
 func (r *Runtime) IsExitRouteActive(ctx context.Context) bool {
 	if r == nil || !r.IsRunning() {
