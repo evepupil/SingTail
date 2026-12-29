@@ -22,10 +22,12 @@ import {
   type TunPendingAction,
   type ViewId,
 } from "./state/selectors";
+import { SIDEBAR_PROXY_MODE_OPTIONS } from "./state/networkSettings";
 import type {
   DashboardSnapshot,
   ExitTransportMode,
   OrgLoginSession,
+  ProxyMode,
   RoutingMode,
   RuleAction,
   SanitizedExport,
@@ -284,6 +286,13 @@ export function App() {
     const nextEnabled = !snapshot.tunEnabled;
     const pendingAction: TunPendingAction = nextEnabled ? "enabling" : "disabling";
     const active = getActiveExit(snapshot.exitNodes, snapshot.activeExitId);
+    const currentProxyMode: ProxyMode =
+      snapshot.settings.proxyMode === "mixed" ? "mixed" : "tun";
+    const modeLabel = currentProxyMode === "mixed" ? "混合代理" : "虚拟网卡";
+    const needsPrivilege =
+      currentProxyMode === "tun" ||
+      (Boolean(snapshot.settings.exitTransport) &&
+        snapshot.settings.exitTransport !== "auto");
 
     tunPendingRef.current = pendingAction;
     setTunActionPending(pendingAction);
@@ -297,8 +306,8 @@ export function App() {
                 kind: "verifying",
                 text:
                   snapshot.routingMode === "direct"
-                    ? "正在开启虚拟网卡并启动内核…"
-                    : `正在开启虚拟网卡并核验 ${active?.label ?? "当前出口"} 连通性…`,
+                    ? `正在开启${modeLabel}并启动内核…`
+                    : `正在开启${modeLabel}并核验 ${active?.label ?? "当前出口"} 连通性…`,
               },
             }
           : prev,
@@ -307,14 +316,20 @@ export function App() {
 
     try {
       const data =
-        nextEnabled && snapshot.privileged === false
+        nextEnabled && snapshot.privileged === false && needsPrivilege
           ? await runMutation(async () => {
               await daemonClient.elevatePrivilege();
               return daemonClient.setTun(true);
             }, "已授权后台服务并开启 TUN")
           : await runMutation(
               () => daemonClient.setTun(nextEnabled),
-              nextEnabled ? "TUN 已开启" : "TUN 已关闭",
+              nextEnabled
+                ? currentProxyMode === "mixed"
+                  ? "混合代理已开启"
+                  : "TUN 已开启"
+                : currentProxyMode === "mixed"
+                  ? "混合代理已关闭"
+                  : "TUN 已关闭",
             );
       if (!data) {
         tunPendingRef.current = null;
@@ -579,6 +594,24 @@ export function App() {
     [snapshot, savingSettings, handleUpdateSettings],
   );
 
+  const handleChangeProxyMode = useCallback(
+    (mode: ProxyMode) => {
+      if (!snapshot || savingSettings || tunPendingRef.current !== null || snapshot.tunPending) {
+        return;
+      }
+      const current: ProxyMode =
+        snapshot.settings.proxyMode === "mixed" ? "mixed" : "tun";
+      if (current === mode) {
+        return;
+      }
+      void handleUpdateSettings({
+        ...snapshot.settings,
+        proxyMode: mode,
+      });
+    },
+    [snapshot, savingSettings, handleUpdateSettings],
+  );
+
   const handleFetchExport = useCallback((): Promise<SanitizedExport> => {
     return daemonClient.exportConfig();
   }, []);
@@ -618,10 +651,13 @@ export function App() {
   const activeExit = snapshot
     ? getActiveExit(snapshot.exitNodes, snapshot.activeExitId)
     : undefined;
+  const activeProxyMode: ProxyMode =
+    snapshot?.settings.proxyMode === "mixed" ? "mixed" : "tun";
   const tunStatus = getTunStatusDisplay(
     Boolean(snapshot?.tunEnabled),
     snapshot?.tunPending,
     tunActionPending,
+    activeProxyMode,
   );
 
   const navItems: ReadonlyArray<{
@@ -847,6 +883,25 @@ export function App() {
                 />
               </div>
 
+              <div
+                className="mode-seg-group is-two-col"
+                role="group"
+                aria-label="接入模式"
+              >
+                {SIDEBAR_PROXY_MODE_OPTIONS.map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    disabled={!snapshot || savingSettings || tunStatus.pending}
+                    className={`mode-seg-btn ${activeProxyMode === opt.value ? "is-active" : ""}`}
+                    data-testid={`sidebar-proxy-mode-${opt.value}`}
+                    onClick={() => handleChangeProxyMode(opt.value)}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+
               <div className="mode-seg-group" role="group" aria-label="分流模式">
                 {MODES.map((m) => (
                   <button
@@ -941,6 +996,7 @@ export function App() {
               <OverviewView
                 theme={theme}
                 tunEnabled={snapshot.tunEnabled}
+                proxyMode={activeProxyMode}
                 privileged={snapshot.privileged !== false}
                 coreAvailable={snapshot.coreAvailable}
                 activeExitId={snapshot.activeExitId}

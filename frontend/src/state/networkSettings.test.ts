@@ -5,9 +5,11 @@ import {
   PROXY_DNS_PRESETS,
   countEnabledProcessRules,
   formatCidrList,
+  formatMixedProxyAddr,
   matchDnsPresetValue,
   parseBoundedInt,
   parseCidrInput,
+  parseMixedPort,
   sameStringArray,
 } from "./networkSettings";
 
@@ -36,6 +38,19 @@ describe("networkSettings helpers", () => {
     expect(parseBoundedInt("1501", 1280, 1500)).toBeNull();
     expect(parseBoundedInt("-1", 0, 2000)).toBeNull();
     expect(parseBoundedInt("150ms", 0, 2000)).toBeNull();
+  });
+
+  it("validates custom mixed proxy port and formats loopback address", () => {
+    expect(parseMixedPort("17899")).toEqual({ port: 17899 });
+    expect(parseMixedPort("18900")).toEqual({ port: 18900 });
+    expect(parseMixedPort("80").port).toBeNull();
+    expect(parseMixedPort("70000").port).toBeNull();
+    expect(parseMixedPort("4189").port).toBeNull();
+    expect(parseMixedPort("19090").port).toBeNull();
+    expect(parseMixedPort("abc").port).toBeNull();
+    expect(formatMixedProxyAddr(18900)).toBe("127.0.0.1:18900");
+    expect(formatMixedProxyAddr(0)).toBe("127.0.0.1:17899");
+    expect(formatMixedProxyAddr(undefined)).toBe("127.0.0.1:17899");
   });
 
   it("matches known DNS presets or falls back to custom", () => {

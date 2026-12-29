@@ -17,6 +17,13 @@ const (
 	TransportIPv4 ExitTransportMode = "ipv4"
 )
 
+type ProxyMode string
+
+const (
+	ProxyModeTun   ProxyMode = "tun"
+	ProxyModeMixed ProxyMode = "mixed"
+)
+
 type RuleAction string
 
 const (
@@ -162,13 +169,16 @@ type BannerNotice struct {
 	Text string `json:"text"`
 }
 
-// SystemSettings stores user-configurable daemon, TUN, DNS, sniffing, and proxy forwarding preferences.
+// SystemSettings stores user-configurable daemon, proxy mode, TUN, DNS, sniffing, and proxy forwarding preferences.
 type SystemSettings struct {
 	AutoStartService     bool              `json:"autoStartService"`
 	AutoVerifyIP         bool              `json:"autoVerifyIp"`
 	FallbackProxyEnabled bool              `json:"fallbackProxyEnabled"`
 	FallbackProxyAddr    string            `json:"fallbackProxyAddr"`
 	AutoUpdateRulesDays  int               `json:"autoUpdateRulesDays"`
+	ProxyMode            ProxyMode         `json:"proxyMode"`
+	MixedPort            int               `json:"mixedPort"`
+	AutoSystemProxy      bool              `json:"autoSystemProxy"`
 	ExitTransport        ExitTransportMode `json:"exitTransport"`
 	DirectIPv6Enabled    bool              `json:"directIpv6Enabled"`
 	TunMTU               int               `json:"tunMtu"`
@@ -191,6 +201,9 @@ func DefaultSystemSettings() SystemSettings {
 		FallbackProxyEnabled: false,
 		FallbackProxyAddr:    "127.0.0.1:7897",
 		AutoUpdateRulesDays:  14,
+		ProxyMode:            ProxyModeTun,
+		MixedPort:            17899,
+		AutoSystemProxy:      true,
 		ExitTransport:        TransportAuto,
 		DirectIPv6Enabled:    true,
 		TunMTU:               1400,

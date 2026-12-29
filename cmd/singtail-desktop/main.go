@@ -26,6 +26,7 @@ import (
 
 	"github.com/singtail/singtail/internal/contract"
 	"github.com/singtail/singtail/internal/daemon"
+	"github.com/singtail/singtail/internal/engine"
 	"github.com/singtail/singtail/internal/syswin"
 )
 
@@ -61,6 +62,10 @@ type desktopRuntime struct {
 	httpSrv        *http.Server
 	embeddedDaemon *daemon.Server
 	currentHandler atomic.Pointer[http.Handler]
+	sysProxy       *syswin.SystemProxyManager
+	syncStopCh     chan struct{}
+	syncStopOnce   sync.Once
+	exitPrepared   atomic.Bool
 }
 
 func (m *desktopRuntime) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -72,12 +77,31 @@ func (m *desktopRuntime) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		m.handleTunWithAutoElevate(w, r)
 		return
 	}
+	if r.Method == http.MethodPut && r.URL.Path == "/api/settings" && m.needsPrivilegeBeforeSettings(r) {
+		m.handleSettingsWithAutoElevate(w, r)
+		return
+	}
+
+	preRestore := m.shouldPreRestoreSystemProxy(r)
+	if preRestore {
+		m.restoreSystemProxyNow("")
+	}
+
 	h := m.currentHandler.Load()
 	if h == nil || *h == nil {
 		http.Error(w, `{"error":"守护服务尚未就绪"}`, http.StatusServiceUnavailable)
 		return
 	}
+
+	shouldSyncAfter := (r.Method == http.MethodPost && (r.URL.Path == "/api/tun" || r.URL.Path == "/api/orgs")) ||
+		(r.Method == http.MethodDelete && r.URL.Path == "/api/orgs") ||
+		(r.Method == http.MethodPut && r.URL.Path == "/api/settings")
+
 	(*h).ServeHTTP(w, r)
+
+	if shouldSyncAfter || preRestore {
+		m.reconcileSystemProxyFromLiveDaemon()
+	}
 }
 
 func (m *desktopRuntime) needsPrivilegeBeforeTun(r *http.Request) bool {
@@ -91,19 +115,231 @@ func (m *desktopRuntime) needsPrivilegeBeforeTun(r *http.Request) bool {
 		return false
 	}
 
-	body, err := io.ReadAll(io.LimitReader(r.Body, 64<<10))
+	body, err := readAndRestoreRequestBody(r)
 	if err != nil {
 		return false
+	}
+	var req contract.SetTunRequest
+	if json.Unmarshal(body, &req) != nil || !req.Enabled {
+		return false
+	}
+
+	// Mixed proxy mode without single-stack firewall rules works without UAC elevation.
+	if snap, snapErr := m.fetchCurrentSnapshot(); snapErr == nil {
+		if snap.Settings.ProxyMode == contract.ProxyModeMixed &&
+			(snap.Settings.ExitTransport == "" || snap.Settings.ExitTransport == contract.TransportAuto) {
+			return false
+		}
+	}
+	return true
+}
+
+func (m *desktopRuntime) needsPrivilegeBeforeSettings(r *http.Request) bool {
+	if runtime.GOOS != "windows" || m.demo || !m.realProbe || syswin.IsElevated() {
+		return false
+	}
+	m.mu.Lock()
+	hasEmbedded := m.embeddedDaemon != nil
+	m.mu.Unlock()
+	if !hasEmbedded {
+		return false
+	}
+
+	body, err := readAndRestoreRequestBody(r)
+	if err != nil {
+		return false
+	}
+	var next contract.SystemSettings
+	if json.Unmarshal(body, &next) != nil {
+		return false
+	}
+	snap, snapErr := m.fetchCurrentSnapshot()
+	if snapErr != nil || !snap.TunEnabled {
+		return false
+	}
+	wantMode := next.ProxyMode
+	if wantMode == "" {
+		wantMode = snap.Settings.ProxyMode
+	}
+	wantTransport := next.ExitTransport
+	if wantTransport == "" {
+		wantTransport = snap.Settings.ExitTransport
+	}
+	return wantMode == contract.ProxyModeTun || (wantTransport != "" && wantTransport != contract.TransportAuto)
+}
+
+func (m *desktopRuntime) handleSettingsWithAutoElevate(w http.ResponseWriter, r *http.Request) {
+	m.restoreSystemProxyNow("")
+	if err := m.elevateRuntime(); err != nil {
+		if errors.Is(err, errRelaunchingElevated) {
+			writeDesktopJSONError(w, http.StatusConflict, "正在以管理员权限重启，请在新窗口中切换至 TUN 模式")
+			go func() {
+				time.Sleep(150 * time.Millisecond)
+				os.Exit(0)
+			}()
+			return
+		}
+		writeDesktopJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	h := m.currentHandler.Load()
+	if h == nil || *h == nil {
+		writeDesktopJSONError(w, http.StatusServiceUnavailable, "后台服务尚未就绪")
+		return
+	}
+	(*h).ServeHTTP(w, r)
+	m.reconcileSystemProxyFromLiveDaemon()
+}
+
+func (m *desktopRuntime) shouldPreRestoreSystemProxy(r *http.Request) bool {
+	if m.demo || !m.realProbe || m.sysProxy == nil {
+		return false
+	}
+	switch {
+	case r.Method == http.MethodPost && r.URL.Path == "/api/tun":
+		body, err := readAndRestoreRequestBody(r)
+		if err != nil {
+			return false
+		}
+		var req contract.SetTunRequest
+		return json.Unmarshal(body, &req) == nil && !req.Enabled
+	case r.Method == http.MethodPut && r.URL.Path == "/api/settings":
+		body, err := readAndRestoreRequestBody(r)
+		if err != nil {
+			return false
+		}
+		var raw map[string]any
+		if json.Unmarshal(body, &raw) != nil {
+			return false
+		}
+		if mode, ok := raw["proxyMode"].(string); ok && strings.EqualFold(strings.TrimSpace(mode), string(contract.ProxyModeTun)) {
+			return true
+		}
+		if autoSys, ok := raw["autoSystemProxy"].(bool); ok && !autoSys {
+			return true
+		}
+		return false
+	default:
+		return false
+	}
+}
+
+func readAndRestoreRequestBody(r *http.Request) ([]byte, error) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, 64<<10))
+	if err != nil {
+		return nil, err
 	}
 	_ = r.Body.Close()
 	r.Body = io.NopCloser(bytes.NewReader(body))
 	r.ContentLength = int64(len(body))
+	return body, nil
+}
 
-	var req contract.SetTunRequest
-	if json.Unmarshal(body, &req) != nil {
-		return false
+func (m *desktopRuntime) syncSystemProxyFromSnapshot(snap contract.DashboardSnapshot) {
+	if m.demo || !m.realProbe || m.sysProxy == nil {
+		return
 	}
-	return req.Enabled
+	want := snap.TunEnabled &&
+		snap.Settings.ProxyMode == contract.ProxyModeMixed &&
+		snap.Settings.AutoSystemProxy
+	server := engine.MixedProxyAddr(snap.Settings.MixedPort)
+	if err := m.sysProxy.Sync(want, server); err != nil {
+		log.Printf("sync system proxy warning: %v", err)
+	}
+}
+
+func (m *desktopRuntime) restoreSystemProxyNow(expectedServer string) {
+	if m.demo || !m.realProbe || m.sysProxy == nil {
+		return
+	}
+	if err := m.sysProxy.RestoreIfManaged(expectedServer); err != nil {
+		log.Printf("restore system proxy warning: %v", err)
+	}
+}
+
+func (m *desktopRuntime) fetchCurrentSnapshot() (contract.DashboardSnapshot, error) {
+	return fetchLiveSnapshot(m.apiBaseURL)
+}
+
+func (m *desktopRuntime) reconcileSystemProxyFromLiveDaemon() {
+	if m.demo || !m.realProbe || m.sysProxy == nil {
+		return
+	}
+	snap, err := m.fetchCurrentSnapshot()
+	if err != nil {
+		return
+	}
+	m.syncSystemProxyFromSnapshot(snap)
+}
+
+func (m *desktopRuntime) startSystemProxyWatcher() {
+	if m.demo || !m.realProbe || m.sysProxy == nil {
+		return
+	}
+	m.reconcileSystemProxyFromLiveDaemon()
+
+	stopCh := make(chan struct{})
+	m.mu.Lock()
+	m.syncStopCh = stopCh
+	m.mu.Unlock()
+
+	go func() {
+		ticker := time.NewTicker(2 * time.Second)
+		defer ticker.Stop()
+		consecutiveFailures := 0
+		for {
+			select {
+			case <-stopCh:
+				return
+			case <-ticker.C:
+				snap, err := m.fetchCurrentSnapshot()
+				if err != nil {
+					consecutiveFailures++
+					if consecutiveFailures >= 2 && m.sysProxy.ManagedServer() != "" {
+						m.restoreSystemProxyNow("")
+					}
+					continue
+				}
+				consecutiveFailures = 0
+				m.syncSystemProxyFromSnapshot(snap)
+			}
+		}
+	}()
+}
+
+func (m *desktopRuntime) stopSystemProxyWatcher() {
+	m.syncStopOnce.Do(func() {
+		m.mu.Lock()
+		ch := m.syncStopCh
+		m.mu.Unlock()
+		if ch != nil {
+			close(ch)
+		}
+	})
+}
+
+// prepareExit runs when the user quits SingTail from the tray or terminates the app.
+// In mixed proxy mode, it immediately restores the OS system proxy and turns off the proxy in the daemon.
+func (m *desktopRuntime) prepareExit() {
+	if !m.exitPrepared.CompareAndSwap(false, true) {
+		return
+	}
+	m.stopSystemProxyWatcher()
+	if m.demo || !m.realProbe {
+		return
+	}
+
+	snap, err := m.fetchCurrentSnapshot()
+	if err == nil && snap.TunEnabled && snap.Settings.ProxyMode == contract.ProxyModeMixed {
+		m.restoreSystemProxyNow(engine.MixedProxyAddr(snap.Settings.MixedPort))
+		_ = sendJSONViaAPIWithTimeout(http.MethodPost, m.apiBaseURL+"/api/tun", contract.SetTunRequest{Enabled: false}, 5*time.Second)
+		return
+	}
+	if m.sysProxy != nil {
+		if restoreErr := m.sysProxy.RestoreOnExit(); restoreErr != nil {
+			log.Printf("restore system proxy on exit warning: %v", restoreErr)
+		}
+	}
 }
 
 func (m *desktopRuntime) handleElevatePrivilege(w http.ResponseWriter) {
@@ -373,6 +609,7 @@ func (m *desktopRuntime) stopEmbeddedLocked() {
 }
 
 func (m *desktopRuntime) close() {
+	m.prepareExit()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.stopEmbeddedLocked()
@@ -425,6 +662,11 @@ func main() {
 		log.Fatalf("load embedded frontend: %v", err)
 	}
 
+	sysProxyBackupPath := filepath.Join(resolvedDataDir, "sysproxy-backup.json")
+	if strings.TrimSpace(resolvedServiceDir) != "" {
+		sysProxyBackupPath = filepath.Join(resolvedServiceDir, "sysproxy-backup.json")
+	}
+
 	mgr := &desktopRuntime{
 		listenAddr: *listenAddr,
 		apiBaseURL: apiBaseURL,
@@ -433,6 +675,7 @@ func main() {
 		staticFS:   staticFS,
 		realProbe:  *realProbe,
 		demo:       *demo,
+		sysProxy:   syswin.NewSystemProxyManager(sysProxyBackupPath),
 	}
 
 	relaunched, err := mgr.bootstrap(!*noElevate)
@@ -442,6 +685,7 @@ func main() {
 	if relaunched {
 		return
 	}
+	mgr.startSystemProxyWatcher()
 	defer mgr.close()
 
 	if runErr := runDesktopWindow(staticFS, mgr, apiBaseURL); runErr != nil {
@@ -684,84 +928,126 @@ func buildClientBaseURL(listenAddr string) (string, error) {
 	return "http://" + net.JoinHostPort(host, port), nil
 }
 
-func buildLiveTrayActions(apiBaseURL string) []syswin.TrayAction {
-	snap, err := fetchLiveSnapshot(apiBaseURL)
+func (m *desktopRuntime) buildLiveTrayActions() []syswin.TrayAction {
+	snap, err := m.fetchCurrentSnapshot()
 	if err != nil {
 		return []syswin.TrayAction{
 			{
-				Label: "切换 TUN 开关",
+				Label: "切换代理开关",
 				OnClick: func() {
-					_ = toggleTunViaAPI(apiBaseURL)
+					_ = m.toggleRoutingFromTray()
 				},
 			},
 		}
 	}
 
-	tunLabel := "开启 TUN 虚拟网卡"
-	if snap.TunEnabled {
-		tunLabel = "TUN 已开启"
+	isMixed := snap.Settings.ProxyMode == contract.ProxyModeMixed
+	toggleLabel := "开启 TUN 虚拟网卡"
+	if isMixed {
+		toggleLabel = "开启混合代理"
 	}
-	nextTun := !snap.TunEnabled
+	if snap.TunEnabled {
+		if isMixed {
+			toggleLabel = "混合代理已开启"
+		} else {
+			toggleLabel = "TUN 已开启"
+		}
+	}
+	nextEnabled := !snap.TunEnabled
 
 	actions := []syswin.TrayAction{
 		{
-			Label:   tunLabel,
+			Label:   toggleLabel,
 			Checked: snap.TunEnabled,
 			OnClick: func() {
-				_ = postJSONViaAPI(apiBaseURL+"/api/tun", contract.SetTunRequest{Enabled: nextTun})
+				_ = m.setRoutingEnabledFromTray(nextEnabled)
 			},
 		},
 		{Separator: true},
 		{
+			Label:   "接入：TUN 模式",
+			Checked: !isMixed,
+			OnClick: func() {
+				next := snap.Settings.Clone()
+				next.ProxyMode = contract.ProxyModeTun
+				_ = m.updateSettingsFromTray(next)
+			},
+		},
+		{
+			Label:   fmt.Sprintf("接入：混合代理 (:%d)", effectiveMixedPort(snap.Settings.MixedPort)),
+			Checked: isMixed,
+			OnClick: func() {
+				next := snap.Settings.Clone()
+				next.ProxyMode = contract.ProxyModeMixed
+				_ = m.updateSettingsFromTray(next)
+			},
+		},
+	}
+
+	if isMixed {
+		actions = append(actions, syswin.TrayAction{
+			Label:   "自动接管系统代理",
+			Checked: snap.Settings.AutoSystemProxy,
+			OnClick: func() {
+				next := snap.Settings.Clone()
+				next.AutoSystemProxy = !snap.Settings.AutoSystemProxy
+				_ = m.updateSettingsFromTray(next)
+			},
+		})
+	}
+
+	actions = append(actions,
+		syswin.TrayAction{Separator: true},
+		syswin.TrayAction{
 			Label:   "模式：规则",
 			Checked: snap.RoutingMode == contract.ModeRule,
 			OnClick: func() {
-				_ = postJSONViaAPI(apiBaseURL+"/api/mode", contract.SetModeRequest{Mode: contract.ModeRule})
+				_ = postJSONViaAPI(m.apiBaseURL+"/api/mode", contract.SetModeRequest{Mode: contract.ModeRule})
 			},
 		},
-		{
+		syswin.TrayAction{
 			Label:   "模式：全局",
 			Checked: snap.RoutingMode == contract.ModeGlobal,
 			OnClick: func() {
-				_ = postJSONViaAPI(apiBaseURL+"/api/mode", contract.SetModeRequest{Mode: contract.ModeGlobal})
+				_ = postJSONViaAPI(m.apiBaseURL+"/api/mode", contract.SetModeRequest{Mode: contract.ModeGlobal})
 			},
 		},
-		{
+		syswin.TrayAction{
 			Label:   "模式：直连",
 			Checked: snap.RoutingMode == contract.ModeDirect,
 			OnClick: func() {
-				_ = postJSONViaAPI(apiBaseURL+"/api/mode", contract.SetModeRequest{Mode: contract.ModeDirect})
+				_ = postJSONViaAPI(m.apiBaseURL+"/api/mode", contract.SetModeRequest{Mode: contract.ModeDirect})
 			},
 		},
-		{Separator: true},
-		{
+		syswin.TrayAction{Separator: true},
+		syswin.TrayAction{
 			Label:   "出口传输：双栈",
 			Checked: snap.Settings.ExitTransport == "" || snap.Settings.ExitTransport == contract.TransportAuto,
 			OnClick: func() {
 				next := snap.Settings.Clone()
 				next.ExitTransport = contract.TransportAuto
-				_ = putJSONViaAPI(apiBaseURL+"/api/settings", next)
+				_ = m.updateSettingsFromTray(next)
 			},
 		},
-		{
+		syswin.TrayAction{
 			Label:   "出口传输：仅 IPv6",
 			Checked: snap.Settings.ExitTransport == contract.TransportIPv6,
 			OnClick: func() {
 				next := snap.Settings.Clone()
 				next.ExitTransport = contract.TransportIPv6
-				_ = putJSONViaAPI(apiBaseURL+"/api/settings", next)
+				_ = m.updateSettingsFromTray(next)
 			},
 		},
-		{
+		syswin.TrayAction{
 			Label:   "出口传输：仅 IPv4",
 			Checked: snap.Settings.ExitTransport == contract.TransportIPv4,
 			OnClick: func() {
 				next := snap.Settings.Clone()
 				next.ExitTransport = contract.TransportIPv4
-				_ = putJSONViaAPI(apiBaseURL+"/api/settings", next)
+				_ = m.updateSettingsFromTray(next)
 			},
 		},
-	}
+	)
 
 	if len(snap.ExitNodes) > 0 {
 		actions = append(actions, syswin.TrayAction{Separator: true})
@@ -779,13 +1065,46 @@ func buildLiveTrayActions(apiBaseURL string) []syswin.TrayAction {
 				Label:   label,
 				Checked: nodeID == snap.ActiveExitID,
 				OnClick: func() {
-					_ = postJSONViaAPI(apiBaseURL+"/api/exit/switch", contract.SwitchExitRequest{ExitID: nodeID})
+					_ = postJSONViaAPI(m.apiBaseURL+"/api/exit/switch", contract.SwitchExitRequest{ExitID: nodeID})
 				},
 			})
 		}
 	}
 
 	return actions
+}
+
+func effectiveMixedPort(port int) int {
+	if port < engine.MinMixedPort || port > engine.MaxMixedPort {
+		return engine.DefaultMixedPort
+	}
+	return port
+}
+
+func (m *desktopRuntime) toggleRoutingFromTray() error {
+	snap, err := m.fetchCurrentSnapshot()
+	if err != nil {
+		return err
+	}
+	return m.setRoutingEnabledFromTray(!snap.TunEnabled)
+}
+
+func (m *desktopRuntime) setRoutingEnabledFromTray(enabled bool) error {
+	if !enabled {
+		m.restoreSystemProxyNow("")
+	}
+	err := postJSONViaAPI(m.apiBaseURL+"/api/tun", contract.SetTunRequest{Enabled: enabled})
+	m.reconcileSystemProxyFromLiveDaemon()
+	return err
+}
+
+func (m *desktopRuntime) updateSettingsFromTray(next contract.SystemSettings) error {
+	if next.ProxyMode == contract.ProxyModeTun || !next.AutoSystemProxy {
+		m.restoreSystemProxyNow("")
+	}
+	err := putJSONViaAPI(m.apiBaseURL+"/api/settings", next)
+	m.reconcileSystemProxyFromLiveDaemon()
+	return err
 }
 
 func fetchLiveSnapshot(apiBaseURL string) (contract.DashboardSnapshot, error) {
@@ -811,14 +1130,6 @@ func fetchLiveSnapshot(apiBaseURL string) (contract.DashboardSnapshot, error) {
 	return snap, nil
 }
 
-func toggleTunViaAPI(apiBaseURL string) error {
-	snap, err := fetchLiveSnapshot(apiBaseURL)
-	if err != nil {
-		return err
-	}
-	return postJSONViaAPI(apiBaseURL+"/api/tun", contract.SetTunRequest{Enabled: !snap.TunEnabled})
-}
-
 func postJSONViaAPI(endpoint string, body any) error {
 	return sendJSONViaAPI(http.MethodPost, endpoint, body)
 }
@@ -828,6 +1139,10 @@ func putJSONViaAPI(endpoint string, body any) error {
 }
 
 func sendJSONViaAPI(method, endpoint string, body any) error {
+	return sendJSONViaAPIWithTimeout(method, endpoint, body, 60*time.Second)
+}
+
+func sendJSONViaAPIWithTimeout(method, endpoint string, body any, timeout time.Duration) error {
 	payload, err := json.Marshal(body)
 	if err != nil {
 		return err
@@ -837,7 +1152,7 @@ func sendJSONViaAPI(method, endpoint string, body any) error {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	client := &http.Client{Timeout: 60 * time.Second}
+	client := &http.Client{Timeout: timeout}
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
@@ -845,7 +1160,7 @@ func sendJSONViaAPI(method, endpoint string, body any) error {
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		return fmt.Errorf("POST %s returned HTTP %d: %s", endpoint, resp.StatusCode, strings.TrimSpace(string(msg)))
+		return fmt.Errorf("%s %s returned HTTP %d: %s", method, endpoint, resp.StatusCode, strings.TrimSpace(string(msg)))
 	}
 	return nil
 }

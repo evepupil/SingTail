@@ -31,10 +31,9 @@ import (
 
 const (
 	// DaemonBuildTag identifies the active daemon feature generation for desktop mismatch detection.
-	DaemonBuildTag = "20261229-disco-relay-probe"
+	DaemonBuildTag = "20261229-dual-proxy-mode"
 
 	defaultDataDir     = "./data"
-	defaultMixedProxy  = engine.DefaultMixedProxy
 	maxJSONBodyBytes   = 2 << 20
 	sampleInterval     = 1 * time.Second
 	bytesPerMB         = 1024 * 1024
@@ -178,6 +177,7 @@ func NewServerWithOptions(opts Options) (*Server, error) {
 	if s.shouldManageSingBox() && persisted.TunEnabled && hasAnyOnlineNode(orgs, nodes) {
 		if err := s.applySingBoxRuntime(context.Background()); err != nil {
 			s.ctrl.SetTun(false)
+			s.cleanupServiceSystemProxy(initialSettings.MixedPort)
 			s.ctrl.SetBanner(&contract.BannerNotice{
 				Kind: "rollback",
 				Text: err.Error(),
@@ -227,6 +227,9 @@ func (s *Server) Close() error {
 	s.closeOnce.Do(func() {
 		close(s.stopCh)
 		s.wg.Wait()
+		if s.shouldManageSingBox() {
+			s.cleanupServiceSystemProxy(s.getSettings().MixedPort)
+		}
 		if s.rt != nil {
 			_ = s.rt.Stop()
 		}
@@ -345,14 +348,45 @@ func (s *Server) handleGetSnapshot(w http.ResponseWriter, r *http.Request) {
 	s.writeSnapshot(w, period)
 }
 
+func (s *Server) currentMixedProxyAddr() string {
+	return engine.MixedProxyAddr(s.getSettings().MixedPort)
+}
+
+func (s *Server) systemProxyBackupPath() string {
+	return filepath.Join(s.dataDir, "sysproxy-backup.json")
+}
+
+func (s *Server) cleanupServiceSystemProxy(ports ...int) {
+	if !syswin.IsWindowsService() {
+		return
+	}
+	servers := make([]string, 0, len(ports)+1)
+	for _, p := range ports {
+		if p > 0 {
+			servers = append(servers, engine.MixedProxyAddr(p))
+		}
+	}
+	servers = append(servers, engine.DefaultMixedProxy)
+	_ = syswin.CleanupServiceUserSystemProxy(s.systemProxyBackupPath(), servers...)
+}
+
+func proxyModeLabel(mode contract.ProxyMode) string {
+	if mode == contract.ProxyModeMixed {
+		return "混合代理"
+	}
+	return "虚拟网卡"
+}
+
 func (s *Server) handleSetTun(w http.ResponseWriter, r *http.Request) {
 	var req contract.SetTunRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	settings := s.getSettings()
+	modeLabel := proxyModeLabel(settings.ProxyMode)
 	if !s.tunMu.TryLock() {
-		writeJSONError(w, http.StatusConflict, "虚拟网卡正在切换中，请稍候")
+		writeJSONError(w, http.StatusConflict, fmt.Sprintf("%s正在切换中，请稍候", modeLabel))
 		return
 	}
 	defer s.tunMu.Unlock()
@@ -371,16 +405,16 @@ func (s *Server) handleSetTun(w http.ResponseWriter, r *http.Request) {
 		activeNode, hasActive := findExitNodeByID(nodes, activeExitID)
 		activeLabel := resolveNodeLabel(activeNode, activeExitID)
 		if mode != contract.ModeDirect && hasActive && !activeNode.Online {
-			msg := fmt.Sprintf("当前出口节点 %s 已离线，无法开启虚拟网卡，请切换其他在线节点或改用直连模式", activeLabel)
+			msg := fmt.Sprintf("当前出口节点 %s 已离线，无法开启%s，请切换其他在线节点或改用直连模式", activeLabel, modeLabel)
 			s.ctrl.SetBanner(&contract.BannerNotice{Kind: "rollback", Text: msg})
 			writeJSONError(w, http.StatusBadRequest, msg)
 			return
 		}
 		if s.rt == nil || !s.rt.IsRunning() {
 			if conflictPath, isOwnOrphan := findConflictingSingBoxProcess(); conflictPath != "" {
-				msg := fmt.Sprintf("检测到系统中已有外部 sing-box 正在运行（%s），请先停止旧进程再开启 TUN", conflictPath)
+				msg := fmt.Sprintf("检测到系统中已有外部 sing-box 正在运行（%s），请先停止旧进程再开启%s", conflictPath, modeLabel)
 				if isOwnOrphan {
-					msg = fmt.Sprintf("检测到上一次残留的 sing-box 内核仍在运行（%s），请先结束旧进程再开启 TUN", conflictPath)
+					msg = fmt.Sprintf("检测到上一次残留的 sing-box 内核仍在运行（%s），请先结束旧进程再开启%s", conflictPath, modeLabel)
 				}
 				s.ctrl.SetBanner(&contract.BannerNotice{Kind: "rollback", Text: msg})
 				writeJSONError(w, http.StatusConflict, msg)
@@ -397,9 +431,9 @@ func (s *Server) handleSetTun(w http.ResponseWriter, r *http.Request) {
 		s.ctrl.SetTunPending(true)
 		defer s.ctrl.SetTunPending(false)
 		if req.Enabled {
-			bannerText := "正在开启虚拟网卡并启动内核…"
+			bannerText := fmt.Sprintf("正在开启%s并启动内核…", modeLabel)
 			if mode != contract.ModeDirect && activeLabel != "" {
-				bannerText = fmt.Sprintf("正在开启虚拟网卡并核验 %s 出口连通性…", activeLabel)
+				bannerText = fmt.Sprintf("正在开启%s并核验 %s 出口连通性…", modeLabel, activeLabel)
 			}
 			s.ctrl.SetBanner(&contract.BannerNotice{
 				Kind: "verifying",
@@ -408,8 +442,9 @@ func (s *Server) handleSetTun(w http.ResponseWriter, r *http.Request) {
 		} else {
 			s.ctrl.SetBanner(&contract.BannerNotice{
 				Kind: "verifying",
-				Text: "正在关闭虚拟网卡…",
+				Text: fmt.Sprintf("正在关闭%s…", modeLabel),
 			})
+			s.cleanupServiceSystemProxy(settings.MixedPort)
 		}
 
 		runCtx, cancel := context.WithTimeout(context.Background(), runtimeStartTimout)
@@ -418,6 +453,7 @@ func (s *Server) handleSetTun(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			if req.Enabled {
 				s.ctrl.SetTun(false)
+				s.cleanupServiceSystemProxy(settings.MixedPort)
 				errMsg := formatTunStartError(activeLabel, err)
 				s.ctrl.SetBanner(&contract.BannerNotice{
 					Kind: "rollback",
@@ -478,7 +514,10 @@ func (s *Server) handleSetMode(w http.ResponseWriter, r *http.Request) {
 	_, prevMode, _, _, _ := s.ctrl.State()
 	s.ctrl.SetMode(req.Mode)
 	if s.shouldManageSingBox() && s.rt != nil && s.rt.IsRunning() {
-		needsTunRouteReload := s.getSettings().TunExcludeCN && ((prevMode == contract.ModeGlobal) != (req.Mode == contract.ModeGlobal))
+		curSettings := s.getSettings()
+		needsTunRouteReload := curSettings.ProxyMode != contract.ProxyModeMixed &&
+			curSettings.TunExcludeCN &&
+			((prevMode == contract.ModeGlobal) != (req.Mode == contract.ModeGlobal))
 		if needsTunRouteReload {
 			reloadCtx, cancel := context.WithTimeout(context.Background(), runtimeStartTimout)
 			reloadErr := s.reloadRuntimeIfRunning(reloadCtx)
@@ -553,7 +592,7 @@ func (s *Server) handleSwitchExit(w http.ResponseWriter, r *http.Request) {
 
 	// SwitchExitAndProbe updates activeExitID or records a rollback BannerNotice on probe failure;
 	// either outcome returns 200 with the latest DashboardSnapshot so the UI renders the banner.
-	activeID, probedIP, _, probeErr := s.ctrl.SwitchExitAndProbe(ctx, target, nodes, verifyIP, defaultMixedProxy)
+	activeID, probedIP, _, probeErr := s.ctrl.SwitchExitAndProbe(ctx, target, nodes, verifyIP, s.currentMixedProxyAddr())
 	if probeErr == nil && probedIP != "" {
 		s.tailnet.UpdateNodePublicIP(activeID, probedIP)
 	}
@@ -1112,6 +1151,10 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	s.settings = normalized.Clone()
 	s.mu.Unlock()
 
+	if prev.ProxyMode == contract.ProxyModeMixed && (normalized.ProxyMode != contract.ProxyModeMixed || !normalized.AutoSystemProxy) {
+		s.cleanupServiceSystemProxy(prev.MixedPort, normalized.MixedPort)
+	}
+
 	if settingsRequireRuntimeReload(prev, normalized) {
 		reloadCtx, cancel := context.WithTimeout(context.Background(), runtimeStartTimout)
 		reloadErr := s.reloadRuntimeIfRunning(reloadCtx)
@@ -1143,19 +1186,26 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 }
 
 func settingsRequireRuntimeReload(prev, next contract.SystemSettings) bool {
-	if prev.ExitTransport != next.ExitTransport ||
+	if prev.ProxyMode != next.ProxyMode ||
+		prev.MixedPort != next.MixedPort ||
+		prev.ExitTransport != next.ExitTransport ||
 		prev.DirectIPv6Enabled != next.DirectIPv6Enabled ||
 		prev.FallbackProxyEnabled != next.FallbackProxyEnabled ||
 		prev.FallbackProxyAddr != next.FallbackProxyAddr ||
-		prev.TunMTU != next.TunMTU ||
-		prev.TunExcludePrivate != next.TunExcludePrivate ||
-		prev.TunExcludeCN != next.TunExcludeCN ||
-		prev.TunStack != next.TunStack ||
 		prev.SniffTimeoutMs != next.SniffTimeoutMs ||
 		prev.FindProcess != next.FindProcess ||
 		prev.CnDNSServer != next.CnDNSServer ||
 		prev.ProxyDNSServer != next.ProxyDNSServer ||
 		prev.BlockVideoP2P != next.BlockVideoP2P {
+		return true
+	}
+	if next.ProxyMode == contract.ProxyModeMixed {
+		return false
+	}
+	if prev.TunMTU != next.TunMTU ||
+		prev.TunExcludePrivate != next.TunExcludePrivate ||
+		prev.TunExcludeCN != next.TunExcludeCN ||
+		prev.TunStack != next.TunStack {
 		return true
 	}
 	if len(prev.TunExcludeCIDRs) != len(next.TunExcludeCIDRs) {
@@ -1212,7 +1262,7 @@ func (s *Server) probeAndSavePublicIPAsync(exitID string) {
 	}
 
 	prober := engine.NewDefaultProber(s.realNetworkProbe)
-	ip, err := prober.ProbePublicIP(ctx, defaultMixedProxy, target)
+	ip, err := prober.ProbePublicIP(ctx, s.currentMixedProxyAddr(), target)
 	if err != nil || strings.TrimSpace(ip) == "" {
 		return
 	}

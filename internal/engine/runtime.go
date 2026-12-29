@@ -362,10 +362,13 @@ func (r *Runtime) ApplyRuntime(ctx context.Context, req RuntimeApplyRequest) err
 	r.doneCh = doneCh
 	r.stderrBuf = stderrBuf
 
+	isMixedMode := normalizedSettings.ProxyMode == contract.ProxyModeMixed
+	mixedProxyAddr := MixedProxyAddr(normalizedSettings.MixedPort)
+
 	logPath := filepath.Join(dataDir, "sing-box.log")
 	readyCtx, readyCancel := context.WithTimeout(ctx, clashReadyTimeout)
 	defer readyCancel()
-	if err := r.waitForClashReady(readyCtx, doneCh, stderrBuf, logPath); err != nil {
+	if err := r.waitForClashReady(readyCtx, doneCh, stderrBuf, logPath, isMixedMode); err != nil {
 		_ = r.stopLocked()
 		return err
 	}
@@ -383,7 +386,7 @@ func (r *Runtime) ApplyRuntime(ctx context.Context, req RuntimeApplyRequest) err
 	}
 	if verifyStartupExit {
 		exitCtx, exitCancel := context.WithTimeout(ctx, exitReadyTimeout)
-		err := waitForExitReady(exitCtx, clashBaseURL, clashModeName(req.Mode), DefaultMixedProxy, doneCh)
+		err := waitForExitReadyForMode(exitCtx, clashBaseURL, clashModeName(req.Mode), mixedProxyAddr, isMixedMode, doneCh)
 		exitCancel()
 		if err != nil {
 			_ = r.stopLocked()
@@ -407,7 +410,7 @@ func readLogFileTail(logPath string, maxLines int) string {
 	return tailOutputLines(string(data), maxLines)
 }
 
-func (r *Runtime) waitForClashReady(ctx context.Context, doneCh <-chan struct{}, stderrBuf *tailBuffer, logPath string) error {
+func (r *Runtime) waitForClashReady(ctx context.Context, doneCh <-chan struct{}, stderrBuf *tailBuffer, logPath string, isMixedMode bool) error {
 	ticker := time.NewTicker(clashPollInterval)
 	defer ticker.Stop()
 
@@ -431,8 +434,11 @@ func (r *Runtime) waitForClashReady(ctx context.Context, doneCh <-chan struct{},
 			if detail == "" && exitErr != nil {
 				detail = exitErr.Error()
 			}
-			if looksLikePrivilegeError(detail) {
+			if !isMixedMode && looksLikePrivilegeError(detail) {
 				return fmt.Errorf("启动虚拟网卡失败（需要管理员/系统服务权限）: %s", detail)
+			}
+			if isMixedMode && looksLikePortBusyError(detail) {
+				return fmt.Errorf("启动混合代理失败（本地混合端口被占用，请在设置中更换端口）: %s", detail)
 			}
 			return fmt.Errorf("sing-box 启动后异常退出: %s", detail)
 		case <-ctx.Done():
@@ -444,7 +450,7 @@ func (r *Runtime) waitForClashReady(ctx context.Context, doneCh <-chan struct{},
 				detail = readLogFileTail(logPath, 6)
 			}
 			if detail != "" {
-				if looksLikePrivilegeError(detail) {
+				if !isMixedMode && looksLikePrivilegeError(detail) {
 					return fmt.Errorf("启动虚拟网卡失败（需要管理员/系统服务权限）: %s", detail)
 				}
 				return fmt.Errorf("等待 sing-box 启动超时: %s", detail)
@@ -453,6 +459,13 @@ func (r *Runtime) waitForClashReady(ctx context.Context, doneCh <-chan struct{},
 		case <-ticker.C:
 		}
 	}
+}
+
+func looksLikePortBusyError(detail string) bool {
+	lower := strings.ToLower(detail)
+	return strings.Contains(lower, "address already in use") ||
+		strings.Contains(lower, "only one usage of each socket address") ||
+		strings.Contains(lower, "bind:")
 }
 
 func checkClashVersion(ctx context.Context, client *http.Client, versionURL string) bool {

@@ -26,6 +26,14 @@ const (
 	// DefaultSniffTimeoutMs is the default sniff timeout optimized for weak networks.
 	DefaultSniffTimeoutMs = 150
 
+	// MinMixedPort is the minimum configurable local mixed proxy port.
+	MinMixedPort = 1024
+	// MaxMixedPort is the maximum configurable local mixed proxy port.
+	MaxMixedPort = 65535
+
+	reservedDaemonPort   = 4189
+	reservedClashAPIPort = 19090
+
 	dnsBootstrapTag       = "dns-bootstrap"
 	defaultCnDoHIPv4      = "https://223.5.5.5/dns-query"
 	defaultCnDoHIPv6      = "https://[2400:3200::1]/dns-query"
@@ -59,6 +67,14 @@ var (
 	}
 )
 
+// MixedProxyAddr returns the local host:port string for the configured mixed inbound port.
+func MixedProxyAddr(port int) string {
+	if port < MinMixedPort || port > MaxMixedPort {
+		port = DefaultMixedPort
+	}
+	return net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+}
+
 // ValidateAndNormalizeSettings validates user network tuning settings and fills defaults for omitted values.
 func ValidateAndNormalizeSettings(in contract.SystemSettings) (contract.SystemSettings, error) {
 	defaults := contract.DefaultSystemSettings()
@@ -66,6 +82,26 @@ func ValidateAndNormalizeSettings(in contract.SystemSettings) (contract.SystemSe
 
 	if out.AutoUpdateRulesDays < 0 {
 		return contract.SystemSettings{}, errors.New("规则更新周期不能为负数")
+	}
+
+	out.ProxyMode = contract.ProxyMode(strings.ToLower(strings.TrimSpace(string(out.ProxyMode))))
+	if out.ProxyMode == "" {
+		out.ProxyMode = defaults.ProxyMode
+	}
+	switch out.ProxyMode {
+	case contract.ProxyModeTun, contract.ProxyModeMixed:
+	default:
+		return contract.SystemSettings{}, fmt.Errorf("不支持的接入模式 %q（仅支持 tun / mixed）", out.ProxyMode)
+	}
+
+	if out.MixedPort == 0 {
+		out.MixedPort = defaults.MixedPort
+	}
+	if out.MixedPort < MinMixedPort || out.MixedPort > MaxMixedPort {
+		return contract.SystemSettings{}, fmt.Errorf("本地混合端口须在 %d～%d 之间", MinMixedPort, MaxMixedPort)
+	}
+	if out.MixedPort == reservedDaemonPort || out.MixedPort == reservedClashAPIPort {
+		return contract.SystemSettings{}, fmt.Errorf("本地混合端口 %d 与内置控制端口冲突，请更换其他端口", out.MixedPort)
 	}
 
 	out.ExitTransport = contract.ExitTransportMode(strings.ToLower(strings.TrimSpace(string(out.ExitTransport))))
@@ -123,12 +159,27 @@ func ValidateAndNormalizeSettings(in contract.SystemSettings) (contract.SystemSe
 
 	out.FallbackProxyAddr = strings.TrimSpace(out.FallbackProxyAddr)
 	if out.FallbackProxyEnabled {
-		if _, err := buildFallbackProxyOutbound(out.FallbackProxyAddr); err != nil {
+		fb, err := buildFallbackProxyOutbound(out.FallbackProxyAddr)
+		if err != nil {
 			return contract.SystemSettings{}, err
+		}
+		if fbHost, _ := fb["server"].(string); isLoopbackHost(fbHost) {
+			if fbPort, _ := fb["server_port"].(int); fbPort == out.MixedPort {
+				return contract.SystemSettings{}, fmt.Errorf("本地代理转发端口 %d 不能与本地混合端口相同，避免环路", out.MixedPort)
+			}
 		}
 	}
 
 	return out, nil
+}
+
+func isLoopbackHost(host string) bool {
+	trimmed := strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
+	if trimmed == "" || trimmed == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(trimmed)
+	return ip != nil && ip.IsLoopback()
 }
 
 func normalizeCIDRList(raw []string) ([]string, error) {

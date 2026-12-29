@@ -159,38 +159,40 @@ func GenerateSingBoxConfigWithOptions(
 		outbounds = append(outbounds, proxyOutbound)
 	}
 
-	excludeAddrs, err := buildTunExcludeAddresses(normalizedSettings)
-	if err != nil {
-		return nil, err
-	}
-
 	ruleSets, availableRuleSets := buildRuleSets(providers, strings.TrimSpace(opts.RulesDir))
 
-	tunInbound := map[string]any{
-		"type":                  "tun",
-		"tag":                   "tun-in",
-		"address":               []string{defaultTunCIDR},
-		"mtu":                   normalizedSettings.TunMTU,
-		"auto_route":            true,
-		"strict_route":          false,
-		"stack":                 normalizedSettings.TunStack,
-		"route_exclude_address": excludeAddrs,
-	}
-	if normalizedSettings.TunExcludeCN && mode != contract.ModeGlobal && hasRuleSetTag(ruleSets, "geoip-cn") {
-		tunInbound["route_exclude_address_set"] = []string{"geoip-cn"}
-	}
-	if targetGOOS != "darwin" {
-		tunInbound["interface_name"] = defaultTunInterface
+	mixedInbound := map[string]any{
+		"type":        "mixed",
+		"tag":         "mixed-in",
+		"listen":      "127.0.0.1",
+		"listen_port": normalizedSettings.MixedPort,
 	}
 
-	inbounds := []map[string]any{
-		tunInbound,
-		{
-			"type":        "mixed",
-			"tag":         "mixed-in",
-			"listen":      "127.0.0.1",
-			"listen_port": DefaultMixedPort,
-		},
+	var inbounds []map[string]any
+	if normalizedSettings.ProxyMode == contract.ProxyModeMixed {
+		inbounds = []map[string]any{mixedInbound}
+	} else {
+		excludeAddrs, err := buildTunExcludeAddresses(normalizedSettings)
+		if err != nil {
+			return nil, err
+		}
+		tunInbound := map[string]any{
+			"type":                  "tun",
+			"tag":                   "tun-in",
+			"address":               []string{defaultTunCIDR},
+			"mtu":                   normalizedSettings.TunMTU,
+			"auto_route":            true,
+			"strict_route":          false,
+			"stack":                 normalizedSettings.TunStack,
+			"route_exclude_address": excludeAddrs,
+		}
+		if normalizedSettings.TunExcludeCN && mode != contract.ModeGlobal && hasRuleSetTag(ruleSets, "geoip-cn") {
+			tunInbound["route_exclude_address_set"] = []string{"geoip-cn"}
+		}
+		if targetGOOS != "darwin" {
+			tunInbound["interface_name"] = defaultTunInterface
+		}
+		inbounds = []map[string]any{tunInbound, mixedInbound}
 	}
 
 	dnsCfg, err := buildDNSConfig(mode, rules, ruleSets, availableRuleSets, normalizedSettings)

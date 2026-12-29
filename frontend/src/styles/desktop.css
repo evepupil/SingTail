@@ -265,14 +265,24 @@
   background: var(--accent-ink);
 }
 
-/* 3-Way Segmented Routing Mode Bar */
+/* 3-Way / 2-Way Segmented Mode Bars */
 .mode-seg-group {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  margin-top: 10px;
+  margin-top: 8px;
   border: 1px solid var(--border-hairline);
   background: var(--bg-rail);
   border-radius: var(--radius-none);
+}
+
+.mode-seg-group.is-two-col {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  margin-top: 10px;
+}
+
+.mode-seg-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .mode-seg-btn {

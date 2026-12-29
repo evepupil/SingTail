@@ -3,7 +3,6 @@ package engine
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -18,7 +17,11 @@ const startupProbeTimeout = 4 * time.Second
 type egressProbeFn func(ctx context.Context, proxyAddr string) (string, error)
 
 func waitForExitReady(ctx context.Context, clashURL, expectedMode, mixedProxyAddr string, done <-chan struct{}) error {
-	return waitForExitReadyWithProbe(ctx, clashURL, expectedMode, mixedProxyAddr, done, probeViaHTTP)
+	return waitForExitReadyForMode(ctx, clashURL, expectedMode, mixedProxyAddr, false, done)
+}
+
+func waitForExitReadyForMode(ctx context.Context, clashURL, expectedMode, mixedProxyAddr string, isMixedMode bool, done <-chan struct{}) error {
+	return waitForExitReadyWithProbeForMode(ctx, clashURL, expectedMode, mixedProxyAddr, isMixedMode, done, probeViaHTTP)
 }
 
 func waitForExitReadyWithProbe(
@@ -29,6 +32,23 @@ func waitForExitReadyWithProbe(
 	done <-chan struct{},
 	proxyProbe egressProbeFn,
 ) error {
+	return waitForExitReadyWithProbeForMode(ctx, clashURL, expectedMode, mixedProxyAddr, false, done, proxyProbe)
+}
+
+func waitForExitReadyWithProbeForMode(
+	ctx context.Context,
+	clashURL string,
+	expectedMode string,
+	mixedProxyAddr string,
+	isMixedMode bool,
+	done <-chan struct{},
+	proxyProbe egressProbeFn,
+) error {
+	modeLabel := "虚拟网卡"
+	if isMixedMode {
+		modeLabel = "混合代理"
+	}
+
 	probeCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	go func() {
@@ -49,7 +69,7 @@ func waitForExitReadyWithProbe(
 		if ok && probeCtx.Err() == nil {
 			select {
 			case <-done:
-				return errors.New("核验出口时网络内核退出，未开启虚拟网卡")
+				return fmt.Errorf("核验出口时网络内核退出，未开启%s", modeLabel)
 			default:
 				return nil
 			}
@@ -65,12 +85,12 @@ func waitForExitReadyWithProbe(
 
 	select {
 	case <-done:
-		return errors.New("核验出口时网络内核退出，未开启虚拟网卡")
+		return fmt.Errorf("核验出口时网络内核退出，未开启%s", modeLabel)
 	default:
 		if lastReason != "" {
-			return fmt.Errorf("出口未能连通公网（%s），未开启虚拟网卡: %w", lastReason, ctx.Err())
+			return fmt.Errorf("出口未能连通公网（%s），未开启%s: %w", lastReason, modeLabel, ctx.Err())
 		}
-		return fmt.Errorf("出口未能连通公网，未开启虚拟网卡: %w", ctx.Err())
+		return fmt.Errorf("出口未能连通公网，未开启%s: %w", modeLabel, ctx.Err())
 	}
 }
 

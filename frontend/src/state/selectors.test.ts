@@ -357,13 +357,18 @@ describe("getTunStatusDisplay", () => {
     });
   });
 
-  it("shows steady on and off states when not pending", () => {
+  it("shows steady on and off states across TUN and mixed proxy modes", () => {
     expect(getTunStatusDisplay(true, false, null)).toEqual({
       label: "TUN 已开启",
       dotClass: "status-dot is-on",
       pending: false,
     });
-    expect(getTunStatusDisplay(false, undefined, null)).toEqual({
+    expect(getTunStatusDisplay(true, false, null, "mixed")).toEqual({
+      label: "混合代理已开启",
+      dotClass: "status-dot is-on",
+      pending: false,
+    });
+    expect(getTunStatusDisplay(false, undefined, null, "mixed")).toEqual({
       label: "已关闭",
       dotClass: "status-dot",
       pending: false,

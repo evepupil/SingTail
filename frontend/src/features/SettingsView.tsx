@@ -2,8 +2,10 @@ import { useEffect, useState } from "react";
 import { SharpSwitch } from "../components/SharpSwitch";
 import {
   CN_DNS_PRESETS,
+  DEFAULT_MIXED_PORT,
   EXIT_TRANSPORT_OPTIONS,
   PROXY_DNS_PRESETS,
+  PROXY_MODE_OPTIONS,
   SNIFF_TIMEOUT_MAX,
   SNIFF_TIMEOUT_MIN,
   SNIFF_TIMEOUT_PRESETS,
@@ -13,15 +15,18 @@ import {
   TUN_STACK_OPTIONS,
   countEnabledProcessRules,
   formatCidrList,
+  formatMixedProxyAddr,
   matchDnsPresetValue,
   parseBoundedInt,
   parseCidrInput,
+  parseMixedPort,
   sameStringArray,
 } from "../state/networkSettings";
 import type { ModalKind } from "../state/selectors";
 import type {
   ExitNode,
   Organization,
+  ProxyMode,
   Rule,
   SystemSettings,
   TunStack,
@@ -56,6 +61,9 @@ export function SettingsView({
   onOpenModal,
   onToast,
 }: SettingsViewProps) {
+  const [mixedPortDraft, setMixedPortDraft] = useState(
+    String(settings.mixedPort || DEFAULT_MIXED_PORT),
+  );
   const [proxyAddrDraft, setProxyAddrDraft] = useState(
     settings.fallbackProxyAddr,
   );
@@ -66,6 +74,10 @@ export function SettingsView({
   const [sniffDraft, setSniffDraft] = useState(String(settings.sniffTimeoutMs));
   const [cnDnsDraft, setCnDnsDraft] = useState(settings.cnDnsServer);
   const [proxyDnsDraft, setProxyDnsDraft] = useState(settings.proxyDnsServer);
+
+  useEffect(() => {
+    setMixedPortDraft(String(settings.mixedPort || DEFAULT_MIXED_PORT));
+  }, [settings.mixedPort]);
 
   useEffect(() => {
     setProxyAddrDraft(settings.fallbackProxyAddr);
@@ -92,6 +104,9 @@ export function SettingsView({
   }, [settings.proxyDnsServer]);
 
   const enabledProcessRules = countEnabledProcessRules(rules);
+  const activeProxyMode: ProxyMode =
+    settings.proxyMode === "mixed" ? "mixed" : "tun";
+  const mixedProxyAddr = formatMixedProxyAddr(settings.mixedPort);
 
   const applyPatch = (patch: Partial<SystemSettings>) => {
     if (savingSettings) {
@@ -101,6 +116,31 @@ export function SettingsView({
       ...settings,
       ...patch,
     });
+  };
+
+  const commitMixedPort = () => {
+    const res = parseMixedPort(mixedPortDraft);
+    const currentPort = settings.mixedPort || DEFAULT_MIXED_PORT;
+    if (res.port === null) {
+      onToast(res.error ?? "本地混合端口无效", true);
+      setMixedPortDraft(String(currentPort));
+      return;
+    }
+    if (res.port === currentPort) {
+      setMixedPortDraft(String(currentPort));
+      return;
+    }
+    applyPatch({ mixedPort: res.port });
+  };
+
+  const copyMixedProxyUrl = async () => {
+    const url = `http://${mixedProxyAddr}`;
+    try {
+      await navigator.clipboard?.writeText(url);
+      onToast(`已复制 ${url}`);
+    } catch {
+      onToast("复制失败", true);
+    }
   };
 
   const commitProxyAddr = () => {
@@ -293,12 +333,91 @@ export function SettingsView({
             )}
           </section>
 
-          <section className="settings-block" aria-label="虚拟网卡设置">
+          <section className="settings-block" aria-label="代理模式">
             <div className="settings-block-head">
-              <span className="eyebrow-mono">虚拟网卡（TUN）</span>
+              <span className="eyebrow-mono">代理模式</span>
               {savingSettings && (
                 <span className="tag-sharp tag-amber">正在生效…</span>
               )}
+            </div>
+
+            <div className="settings-row">
+              <span className="settings-row-label">接入模式</span>
+              <div className="settings-row-control">
+                <div className="seg-tabs" role="group" aria-label="接入模式">
+                  {PROXY_MODE_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      disabled={savingSettings}
+                      className={`seg-tab ${activeProxyMode === opt.value ? "is-active" : ""}`}
+                      data-testid={`settings-proxy-mode-${opt.value}`}
+                      onClick={() => applyPatch({ proxyMode: opt.value })}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="settings-row">
+              <div className="settings-row-label">
+                <span>本地混合端口</span>
+                <span className="tag-sharp font-mono-ui">HTTP / SOCKS5</span>
+              </div>
+              <div className="settings-row-control">
+                <span
+                  className="font-mono-ui"
+                  style={{ fontSize: 12, color: "var(--text-muted)" }}
+                >
+                  127.0.0.1:
+                </span>
+                <input
+                  type="text"
+                  inputMode="numeric"
+                  className="input-sharp font-mono-ui settings-input-num"
+                  aria-label="本地混合端口"
+                  data-testid="input-mixed-port"
+                  disabled={savingSettings}
+                  value={mixedPortDraft}
+                  onChange={(e) => setMixedPortDraft(e.target.value)}
+                  onBlur={commitMixedPort}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.currentTarget.blur();
+                    }
+                  }}
+                />
+                <button
+                  type="button"
+                  className="btn-hairline btn-sm"
+                  data-testid="btn-copy-mixed-proxy"
+                  onClick={() => void copyMixedProxyUrl()}
+                >
+                  复制地址
+                </button>
+              </div>
+            </div>
+
+            <div className="settings-row">
+              <div className="settings-row-label">
+                <span>自动接管系统代理</span>
+                <span className="tag-sharp font-mono-ui">
+                  {activeProxyMode === "mixed"
+                    ? mixedProxyAddr
+                    : "混合代理模式生效"}
+                </span>
+              </div>
+              <SharpSwitch
+                checked={settings.autoSystemProxy}
+                disabled={savingSettings}
+                ariaLabel="自动接管系统代理"
+                testId="switch-auto-system-proxy"
+                onToggle={() =>
+                  applyPatch({ autoSystemProxy: !settings.autoSystemProxy })
+                }
+              />
             </div>
 
             <div className="settings-row">
@@ -319,6 +438,15 @@ export function SettingsView({
                   ))}
                 </div>
               </div>
+            </div>
+          </section>
+
+          <section className="settings-block" aria-label="虚拟网卡设置">
+            <div className="settings-block-head">
+              <span className="eyebrow-mono">虚拟网卡（TUN）</span>
+              {activeProxyMode === "mixed" && (
+                <span className="tag-sharp">TUN 模式生效</span>
+              )}
             </div>
 
             <div className="settings-row">

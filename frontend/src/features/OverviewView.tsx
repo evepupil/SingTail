@@ -6,6 +6,7 @@ import {
   type ExitNode,
   type ExitTransportMode,
   type Organization,
+  type ProxyMode,
   type TrafficPeriodKey,
   type TrafficReport,
 } from "../types/contract";
@@ -25,6 +26,7 @@ import {
 interface OverviewViewProps {
   theme: "dark" | "light";
   tunEnabled: boolean;
+  proxyMode: ProxyMode;
   privileged: boolean;
   coreAvailable: boolean;
   activeExitId: string;
@@ -58,6 +60,7 @@ const PERIOD_TABS: ReadonlyArray<{ id: TrafficPeriodKey; label: string }> = [
 export function OverviewView({
   theme,
   tunEnabled,
+  proxyMode,
   privileged,
   coreAvailable,
   activeExitId,
@@ -148,11 +151,11 @@ export function OverviewView({
             role="status"
             data-testid="banner-missing-core"
           >
-            <span>未检测到 sing-box 内核，TUN 与分流暂不可用</span>
+            <span>未检测到 sing-box 内核，代理与分流暂不可用</span>
           </div>
         )}
 
-        {coreAvailable && !privileged && (
+        {coreAvailable && !privileged && (proxyMode === "tun" || exitTransport !== "auto") && (
           <div
             className="inline-banner is-rollback"
             role="status"

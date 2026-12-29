@@ -6,7 +6,6 @@ import (
 	"context"
 	"io/fs"
 	"log"
-	"net/http"
 	"os"
 	"os/signal"
 	"runtime"
@@ -21,7 +20,7 @@ import (
 	wailsRuntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
-func runDesktopWindow(staticFS fs.FS, apiHandler http.Handler, apiBaseURL string) error {
+func runDesktopWindow(staticFS fs.FS, mgr *desktopRuntime, _ string) error {
 	stopCh := make(chan struct{})
 	var stopOnce sync.Once
 	closeStop := func() {
@@ -49,6 +48,7 @@ func runDesktopWindow(staticFS fs.FS, apiHandler http.Handler, apiBaseURL string
 	defer syswin.SetSingleInstanceActivateHandler(nil)
 
 	quitApp := func() {
+		mgr.prepareExit()
 		closeStop()
 		ctxMu.RLock()
 		ctx := appCtx
@@ -74,13 +74,13 @@ func runDesktopWindow(staticFS fs.FS, apiHandler http.Handler, apiBaseURL string
 			Tooltip: "SingTail — 多组织出口网关",
 			OnOpen:  showMainWindow,
 			OnToggle: func() {
-				if err := toggleTunViaAPI(apiBaseURL); err != nil {
+				if err := mgr.toggleRoutingFromTray(); err != nil {
 					log.Printf("toggle routing failed: %v", err)
 				}
 			},
 			OnQuit: quitApp,
 			BuildActions: func() []syswin.TrayAction {
-				return buildLiveTrayActions(apiBaseURL)
+				return mgr.buildLiveTrayActions()
 			},
 		}
 		go func() {
@@ -101,7 +101,7 @@ func runDesktopWindow(staticFS fs.FS, apiHandler http.Handler, apiBaseURL string
 		BackgroundColour:  &options.RGBA{R: 22, G: 22, B: 24, A: 255},
 		AssetServer: &assetserver.Options{
 			Assets:  staticFS,
-			Handler: apiHandler,
+			Handler: mgr,
 		},
 		Mac: &mac.Options{
 			TitleBar: &mac.TitleBar{
@@ -121,6 +121,7 @@ func runDesktopWindow(staticFS fs.FS, apiHandler http.Handler, apiBaseURL string
 			ctxMu.Unlock()
 		},
 		OnShutdown: func(_ context.Context) {
+			mgr.prepareExit()
 			closeStop()
 		},
 	})

@@ -5,7 +5,6 @@ package main
 import (
 	"io/fs"
 	"log"
-	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -13,7 +12,7 @@ import (
 	"github.com/singtail/singtail/internal/syswin"
 )
 
-func runDesktopWindow(_ fs.FS, _ http.Handler, apiBaseURL string) error {
+func runDesktopWindow(_ fs.FS, mgr *desktopRuntime, apiBaseURL string) error {
 	if err := syswin.OpenBrowser(apiBaseURL); err != nil {
 		log.Printf("open browser failed: %v", err)
 	}
@@ -21,5 +20,6 @@ func runDesktopWindow(_ fs.FS, _ http.Handler, apiBaseURL string) error {
 	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
 	<-sigCh
 	signal.Stop(sigCh)
+	mgr.prepareExit()
 	return nil
 }

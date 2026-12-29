@@ -2,6 +2,7 @@ import type {
   ExitNode,
   ExitTransportMode,
   LiveConnection,
+  ProxyMode,
   Rule,
   RuleAction,
 } from "../types/contract";
@@ -328,6 +329,7 @@ export function getTunStatusDisplay(
   tunEnabled: boolean,
   tunPending: boolean | undefined,
   localPending: TunPendingAction,
+  proxyMode: ProxyMode = "tun",
 ): {
   label: string;
   dotClass: string;
@@ -349,7 +351,7 @@ export function getTunStatusDisplay(
   }
   if (tunEnabled) {
     return {
-      label: "TUN 已开启",
+      label: proxyMode === "mixed" ? "混合代理已开启" : "TUN 已开启",
       dotClass: "status-dot is-on",
       pending: false,
     };

@@ -440,6 +440,26 @@ func TestGeneratedTuningConfigsPassSingBoxCheck(t *testing.T) {
 				return s
 			}(),
 		},
+		{
+			name: "mixed-proxy-rule-default-port",
+			mode: contract.ModeRule,
+			settings: func() contract.SystemSettings {
+				s := contract.DefaultSystemSettings()
+				s.ProxyMode = contract.ProxyModeMixed
+				return s
+			}(),
+		},
+		{
+			name: "mixed-proxy-global-custom-port",
+			mode: contract.ModeGlobal,
+			settings: func() contract.SystemSettings {
+				s := contract.DefaultSystemSettings()
+				s.ProxyMode = contract.ProxyModeMixed
+				s.MixedPort = 18900
+				s.AutoSystemProxy = true
+				return s
+			}(),
+		},
 	}
 
 	for _, p := range profiles {
@@ -1062,5 +1082,111 @@ func TestExitTransportModesAndTransportGuard(t *testing.T) {
 	portMap, portSlice := AllocateEndpointListenPorts(orgs, nodes)
 	if len(portSlice) != 1 || portMap["org-v6"] != portSlice[0] || portSlice[0] < DefaultTailscaleBasePort {
 		t.Fatalf("unexpected allocated endpoint ports: map=%+v slice=%+v", portMap, portSlice)
+	}
+}
+
+func TestGenerateSingBoxConfigMixedProxyModeAndValidation(t *testing.T) {
+	orgs := []contract.Organization{
+		{ID: "org-1", Name: "Studio", NodeHostname: "singtail-studio", StateDir: "data/ts-state-org-1"},
+	}
+	nodes := []contract.ExitNode{
+		{ID: "ts-1", OrgID: "org-1", TailscaleIP: "100.64.0.10", PublicIP: "198.51.100.10", Online: true, Healthy: true},
+	}
+	rules := []contract.Rule{
+		{ID: "r-1", Type: contract.RuleDomainSuffix, Payload: "openai.com", Action: contract.ActionExit, Enabled: true},
+		{ID: "r-final", Type: contract.RuleFinal, Payload: "默认兜底", Action: contract.ActionExit, Enabled: true},
+	}
+	providers := []contract.RuleProvider{
+		{Tag: "geoip-cn", URL: "https://example.com/geoip-cn.srs"},
+		{Tag: "geosite-cn", URL: "https://example.com/geosite-cn.srs"},
+	}
+
+	settings := contract.DefaultSystemSettings()
+	settings.ProxyMode = contract.ProxyModeMixed
+	settings.MixedPort = 18900
+	settings.AutoSystemProxy = true
+
+	raw, err := GenerateSingBoxConfigWithOptions(orgs, nodes, "ts-1", contract.ModeRule, rules, providers, settings, ConfigOptions{
+		TargetGOOS: "windows",
+	})
+	if err != nil {
+		t.Fatalf("GenerateSingBoxConfigWithOptions(mixed) failed: %v", err)
+	}
+
+	var parsed map[string]any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		t.Fatalf("invalid mixed config json: %v", err)
+	}
+
+	inbounds := parsed["inbounds"].([]any)
+	if len(inbounds) != 1 {
+		t.Fatalf("expected exactly 1 inbound (mixed-in only) in mixed mode, got %d: %+v", len(inbounds), inbounds)
+	}
+	mixed := inbounds[0].(map[string]any)
+	if mixed["type"] != "mixed" || mixed["tag"] != "mixed-in" || mixed["listen"] != "127.0.0.1" || int(mixed["listen_port"].(float64)) != 18900 {
+		t.Fatalf("unexpected mixed inbound: %+v", mixed)
+	}
+
+	endpoints := parsed["endpoints"].([]any)
+	if len(endpoints) != 1 {
+		t.Fatalf("expected 1 tailscale endpoint preserved in mixed mode, got %d", len(endpoints))
+	}
+	route := parsed["route"].(map[string]any)
+	if route["find_process"] != true {
+		t.Fatalf("expected route.find_process=true preserved in mixed mode")
+	}
+
+	// Verify custom mixed port also applies in TUN mode alongside tun-in.
+	tunCustomPort := settings.Clone()
+	tunCustomPort.ProxyMode = contract.ProxyModeTun
+	rawTun, err := GenerateSingBoxConfigWithOptions(orgs, nodes, "ts-1", contract.ModeRule, rules, providers, tunCustomPort, ConfigOptions{
+		TargetGOOS: "windows",
+	})
+	if err != nil {
+		t.Fatalf("GenerateSingBoxConfigWithOptions(tun custom port) failed: %v", err)
+	}
+	var parsedTun map[string]any
+	if err := json.Unmarshal(rawTun, &parsedTun); err != nil {
+		t.Fatalf("invalid tun json: %v", err)
+	}
+	tunInbounds := parsedTun["inbounds"].([]any)
+	if len(tunInbounds) != 2 {
+		t.Fatalf("expected 2 inbounds in TUN mode, got %d", len(tunInbounds))
+	}
+	if int(tunInbounds[1].(map[string]any)["listen_port"].(float64)) != 18900 {
+		t.Fatalf("expected TUN mode mixed-in to use custom MixedPort 18900, got %+v", tunInbounds[1])
+	}
+
+	// Validation rejects invalid proxyMode, out-of-range ports, reserved ports, and fallback self-loop.
+	invalidCases := []struct {
+		name   string
+		mutate func(*contract.SystemSettings)
+	}{
+		{name: "bad_mode", mutate: func(s *contract.SystemSettings) { s.ProxyMode = "socks" }},
+		{name: "port_too_low", mutate: func(s *contract.SystemSettings) { s.MixedPort = 80 }},
+		{name: "port_too_high", mutate: func(s *contract.SystemSettings) { s.MixedPort = 70000 }},
+		{name: "port_daemon_conflict", mutate: func(s *contract.SystemSettings) { s.MixedPort = 4189 }},
+		{name: "port_clash_conflict", mutate: func(s *contract.SystemSettings) { s.MixedPort = 19090 }},
+		{name: "fallback_loop", mutate: func(s *contract.SystemSettings) {
+			s.MixedPort = 18900
+			s.FallbackProxyEnabled = true
+			s.FallbackProxyAddr = "127.0.0.1:18900"
+		}},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			s := contract.DefaultSystemSettings()
+			tc.mutate(&s)
+			if _, err := ValidateAndNormalizeSettings(s); err == nil {
+				t.Fatalf("expected validation error for case %s, got nil", tc.name)
+			}
+		})
+	}
+
+	if got := MixedProxyAddr(18900); got != "127.0.0.1:18900" {
+		t.Fatalf("MixedProxyAddr(18900) = %q, want 127.0.0.1:18900", got)
+	}
+	if got := MixedProxyAddr(0); got != DefaultMixedProxy {
+		t.Fatalf("MixedProxyAddr(0) = %q, want %s", got, DefaultMixedProxy)
 	}
 }

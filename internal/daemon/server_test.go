@@ -673,3 +673,68 @@ func TestDaemonNonDisruptivePingPlanB(t *testing.T) {
 		t.Fatalf("expected persisted state.json to contain latencyMs 136, got: %s", string(rawState))
 	}
 }
+
+func TestDaemonDualProxyModeSettingsAndReloadMatrix(t *testing.T) {
+	dataDir := t.TempDir()
+	srv := newDemoServer(t, dataDir)
+	defer func() { _ = srv.Close() }()
+
+	snap := decodeSnapshot(t, doReq(t, srv, http.MethodGet, "/api/snapshot", nil))
+	if snap.Settings.ProxyMode != contract.ProxyModeTun || snap.Settings.MixedPort != 17899 || !snap.Settings.AutoSystemProxy {
+		t.Fatalf("unexpected initial proxy mode settings: %+v", snap.Settings)
+	}
+
+	// Reject invalid proxyMode and conflicting mixedPort.
+	badMode := doReq(t, srv, http.MethodPut, "/api/settings", map[string]any{"proxyMode": "invalid"})
+	if badMode.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid proxyMode, got %d", badMode.Code)
+	}
+	badPort := doReq(t, srv, http.MethodPut, "/api/settings", map[string]any{"mixedPort": 4189})
+	if badPort.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for reserved mixedPort 4189, got %d", badPort.Code)
+	}
+
+	// Switch to mixed mode with custom port and autoSystemProxy=false.
+	updated := decodeSnapshot(t, doReq(t, srv, http.MethodPut, "/api/settings", map[string]any{
+		"proxyMode":       "mixed",
+		"mixedPort":       18901,
+		"autoSystemProxy": false,
+	}))
+	if updated.Settings.ProxyMode != contract.ProxyModeMixed || updated.Settings.MixedPort != 18901 || updated.Settings.AutoSystemProxy {
+		t.Fatalf("mixed proxy mode update not applied: %+v", updated.Settings)
+	}
+
+	// Verify runtime reload matrix.
+	baseTun := contract.DefaultSystemSettings()
+	baseMixed := baseTun.Clone()
+	baseMixed.ProxyMode = contract.ProxyModeMixed
+
+	if !settingsRequireRuntimeReload(baseTun, baseMixed) {
+		t.Fatal("switching ProxyMode from tun to mixed must require runtime reload")
+	}
+
+	mixedToggleSysProxy := baseMixed.Clone()
+	mixedToggleSysProxy.AutoSystemProxy = !mixedToggleSysProxy.AutoSystemProxy
+	if settingsRequireRuntimeReload(baseMixed, mixedToggleSysProxy) {
+		t.Fatal("toggling AutoSystemProxy must not require sing-box restart")
+	}
+
+	mixedPortChange := baseMixed.Clone()
+	mixedPortChange.MixedPort = 18902
+	if !settingsRequireRuntimeReload(baseMixed, mixedPortChange) {
+		t.Fatal("changing MixedPort must require runtime reload")
+	}
+
+	mixedTunOnlyChange := baseMixed.Clone()
+	mixedTunOnlyChange.TunMTU = 1500
+	mixedTunOnlyChange.TunExcludeCN = false
+	if settingsRequireRuntimeReload(baseMixed, mixedTunOnlyChange) {
+		t.Fatal("changing TUN-only parameters while in mixed mode must not restart sing-box")
+	}
+
+	tunMTUChange := baseTun.Clone()
+	tunMTUChange.TunMTU = 1500
+	if !settingsRequireRuntimeReload(baseTun, tunMTUChange) {
+		t.Fatal("changing TunMTU while in TUN mode must require runtime reload")
+	}
+}

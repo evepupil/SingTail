@@ -37,6 +37,9 @@ func TestLoadOrDefaultWhenMissing(t *testing.T) {
 	if got.Settings.TunMTU != 1400 || !got.Settings.TunExcludePrivate || got.Settings.TunStack != "mixed" {
 		t.Fatalf("unexpected TUN tuning defaults: %+v", got.Settings)
 	}
+	if got.Settings.ProxyMode != contract.ProxyModeTun || got.Settings.MixedPort != 17899 || !got.Settings.AutoSystemProxy {
+		t.Fatalf("unexpected proxy mode defaults: %+v", got.Settings)
+	}
 	if got.Settings.SniffTimeoutMs != 150 || !got.Settings.FindProcess || got.Settings.BlockVideoP2P {
 		t.Fatalf("unexpected sniff/process/p2p defaults: %+v", got.Settings)
 	}
@@ -116,6 +119,9 @@ func TestSaveAndLoadAtomic(t *testing.T) {
 			FallbackProxyEnabled: true,
 			FallbackProxyAddr:    "127.0.0.1:7890",
 			AutoUpdateRulesDays:  7,
+			ProxyMode:            contract.ProxyModeMixed,
+			MixedPort:            18888,
+			AutoSystemProxy:      false,
 			ExitTransport:        contract.TransportIPv6,
 			DirectIPv6Enabled:    false,
 			TunMTU:               1500,
@@ -197,6 +203,9 @@ func TestLoadLegacyStateFillsNetworkTuningDefaults(t *testing.T) {
 	}
 	if got.Settings.ExitTransport != contract.TransportAuto || !got.Settings.DirectIPv6Enabled {
 		t.Fatalf("expected legacy upgrade exitTransport=auto and directIpv6Enabled=true, got %+v", got.Settings)
+	}
+	if got.Settings.ProxyMode != contract.ProxyModeTun || got.Settings.MixedPort != 17899 || !got.Settings.AutoSystemProxy {
+		t.Fatalf("expected legacy upgrade proxyMode=tun, mixedPort=17899, autoSystemProxy=true, got %+v", got.Settings)
 	}
 }
 

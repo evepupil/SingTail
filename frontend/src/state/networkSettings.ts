@@ -1,4 +1,30 @@
-import type { ExitTransportMode, Rule, TunStack } from "../types/contract";
+import type {
+  ExitTransportMode,
+  ProxyMode,
+  Rule,
+  TunStack,
+} from "../types/contract";
+
+export const MIXED_PORT_MIN = 1024;
+export const MIXED_PORT_MAX = 65535;
+export const DEFAULT_MIXED_PORT = 17899;
+export const RESERVED_MIXED_PORTS: readonly number[] = [4189, 19090];
+
+export const PROXY_MODE_OPTIONS: ReadonlyArray<{
+  value: ProxyMode;
+  label: string;
+}> = [
+  { value: "tun", label: "TUN 模式" },
+  { value: "mixed", label: "混合代理" },
+];
+
+export const SIDEBAR_PROXY_MODE_OPTIONS: ReadonlyArray<{
+  value: ProxyMode;
+  label: string;
+}> = [
+  { value: "tun", label: "TUN" },
+  { value: "mixed", label: "混合代理" },
+];
 
 export const TUN_MTU_MIN = 1280;
 export const TUN_MTU_MAX = 1500;
@@ -116,6 +142,37 @@ export function parseBoundedInt(
     return null;
   }
   return value;
+}
+
+export function parseMixedPort(raw: string): {
+  port: number | null;
+  error?: string;
+} {
+  const parsed = parseBoundedInt(raw, MIXED_PORT_MIN, MIXED_PORT_MAX);
+  if (parsed === null) {
+    return {
+      port: null,
+      error: `本地混合端口须为 ${MIXED_PORT_MIN}～${MIXED_PORT_MAX} 的整数`,
+    };
+  }
+  if (RESERVED_MIXED_PORTS.includes(parsed)) {
+    return {
+      port: null,
+      error: `端口 ${parsed} 与内置控制端口冲突，请更换其他端口`,
+    };
+  }
+  return { port: parsed };
+}
+
+export function formatMixedProxyAddr(port: number | undefined): string {
+  const effective =
+    typeof port === "number" &&
+    Number.isSafeInteger(port) &&
+    port >= MIXED_PORT_MIN &&
+    port <= MIXED_PORT_MAX
+      ? port
+      : DEFAULT_MIXED_PORT;
+  return `127.0.0.1:${effective}`;
 }
 
 export function countEnabledProcessRules(rules: readonly Rule[]): number {

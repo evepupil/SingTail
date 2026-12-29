@@ -2,6 +2,7 @@
 
 export type RoutingMode = "rule" | "global" | "direct";
 export type ExitTransportMode = "auto" | "ipv6" | "ipv4";
+export type ProxyMode = "tun" | "mixed";
 export type RuleAction = "EXIT" | "DIRECT" | "FALLBACK_PROXY" | "REJECT";
 export type RuleType =
   | "DOMAIN-SUFFIX"
@@ -125,6 +126,9 @@ export interface SystemSettings {
   fallbackProxyEnabled: boolean;
   fallbackProxyAddr: string;
   autoUpdateRulesDays: number;
+  proxyMode: ProxyMode;
+  mixedPort: number;
+  autoSystemProxy: boolean;
   exitTransport: ExitTransportMode;
   directIpv6Enabled: boolean;
   tunMtu: number;

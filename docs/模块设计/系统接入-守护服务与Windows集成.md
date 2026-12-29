@@ -1,6 +1,6 @@
 > - **模块定位**：系统接入层 — 提供带本机鉴权的守护进程控制网关 API、Windows 系统服务注册管理、系统托盘与本机运行中进程枚举
 > - **对应代码**：`internal/daemon/` · `internal/syswin/` · `cmd/singtail-service/`
-> - **所属里程碑**：[M2](../roadmap.md#m2核心业务层多组织与内核编排-系统接入层) · [M5](../roadmap.md#2-里程碑总览) · [M6](../roadmap.md#m6全链路出口传输协议栈切换与国内直连-ipv6-解锁)
+> - **所属里程碑**：[M2](../roadmap.md#m2核心业务层多组织与内核编排-系统接入层) · [M5](../roadmap.md#2-里程碑总览) · [M6](../roadmap.md#m6全链路出口传输协议栈切换与国内直连-ipv6-解锁) · [M7](../roadmap.md#m7双接入模式tun--混合代理与系统代理接管)
 > - **上游架构**：[架构设计.md](../架构设计.md#2-架构分层表)
 > - **当前状态**：已完成
 > - **最近更新**：2026-12-29
@@ -20,6 +20,7 @@
 - `internal/daemon/server.go` & `traffic_tracker.go`：HTTP 路由注册、鉴权中间件、1 秒后台遥测采样与出口专属增量分离。
 - `internal/syswin/process_windows.go` & `process_stub.go`：Windows 下调用 `CreateToolhelp32Snapshot`（纯 Go `golang.org/x/sys/windows`）枚举活动进程；非 Windows 下返回标准快照供跨平台测试与预览。
 - `internal/syswin/service_common.go`、`service_windows.go`、`service_darwin.go` & `service_stub.go`：基于 `golang.org/x/sys/windows/svc` 与 read-only SCM API 实现后台服务状态探测、安装/启动/自启策略同步、以及按需 UAC 提权执行。
+- `internal/syswin/sysproxy_common.go`、`sysproxy_windows.go`、`sysproxy_darwin.go` & `sysproxy_stub.go`：实现跨平台用户会话系统代理管理器（Windows 纯 Go 调用 `wininet.dll` `InternetSetOptionW` 实时生效并持久化备份原配置，macOS 经 `networksetup` 接管与还原），并提供 Windows 服务进程（Session 0）在停服/停核/切回 TUN 时的用户注册表防断网兜底清理。
 - `cmd/singtail-service/main.go`：守护服务可执行入口（支持 `-install`、`-start`、`-uninstall`、便携目录数据绑定与后台服务宿主模式）。
 
 ## 3. 关键决策
@@ -63,3 +64,4 @@ GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./cmd/singtail-service
 | 2026-12-26 | `PUT /api/settings` 支持 `exitTransport` 与 `directIpv6Enabled` 变更热重载及出口公网 IP 异步复测；桌面托盘右键菜单同步新增 `出口传输：双栈 / 仅 IPv6 / 仅 IPv4` 快捷切换。 |
 | 2026-12-26 | 修复未运行受管内核时跳过同目录残留 `sing-box.exe` 导致双内核冲突的隐患，区分提示残留内核与外部内核。 |
 | 2026-12-29 | 升级 `POST /api/exit/ping` 为不断网测速策略（方案 B）：核心运行时经由 Clash API 零中断测算当前活跃出口延迟并持久化，核心未运行时并发执行真实 `tsnet` 打洞体检刷新全部节点的直连/中继状态与延迟；同步组织接口补齐 `tunMu` 互斥保护并更新 `DaemonBuildTag`。 |
+| 2026-12-29 | 接入双接入模式（`TUN / 混合代理`）、自定义混合端口与跨平台系统代理接管：混合代理模式下切换规则/全局/直连免重载、修改纯 TUN 参数免重启且常规双栈无需 UAC 提权；桌面进程负责当前登录会话系统代理的备份、热生效、礼貌还原与退出自动关闭代理，后台服务在停机/失败/切换时额外执行用户注册表防断网兜底清理，同步升级 `DaemonBuildTag` 与托盘右键快捷切换菜单。 |
