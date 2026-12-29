@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/singtail/singtail/internal/cfrelay"
 	"github.com/singtail/singtail/internal/configstore"
 	"github.com/singtail/singtail/internal/contract"
 	"github.com/singtail/singtail/internal/engine"
@@ -31,7 +32,7 @@ import (
 
 const (
 	// DaemonBuildTag identifies the active daemon feature generation for desktop mismatch detection.
-	DaemonBuildTag = "20261229-dual-proxy-mode"
+	DaemonBuildTag = "20261229-cf-relay"
 
 	defaultDataDir     = "./data"
 	maxJSONBodyBytes   = 2 << 20
@@ -64,6 +65,8 @@ type Server struct {
 	cfgStore     *configstore.Store
 	stats        *stats.Store
 	tailnet      *tailnet.Coordinator
+	cfRelays     *cfrelay.Manager
+	cfOptimizer  *cfrelay.Optimizer
 	rules        *rules.Manager
 	ctrl         *engine.Controller
 	rt           *engine.Runtime
@@ -126,8 +129,9 @@ func NewServerWithOptions(opts Options) (*Server, error) {
 	}
 
 	coord := tailnet.NewCoordinator(dataDir, persisted.Orgs, persisted.ExitNodes, opts.DemoMode)
+	cfMgr := cfrelay.NewManager(persisted.CFRelays)
 	orgs := coord.ListOrgs()
-	nodes := coord.ListExitNodes()
+	tsNodes := coord.ListExitNodes()
 
 	var rulesMgr *rules.Manager
 	if isFreshState {
@@ -136,12 +140,18 @@ func NewServerWithOptions(opts Options) (*Server, error) {
 		rulesMgr = rules.NewManager(persisted.CustomRules, persisted.Providers)
 	}
 
-	activeExitID := resolveInitialExitID(persisted.ActiveExitID, nodes)
+	initialSettings := persisted.Settings.Clone()
+	if normalized, normErr := engine.ValidateAndNormalizeSettings(initialSettings); normErr == nil {
+		initialSettings = normalized
+	}
+
+	allNodes := mergeExitNodes(tsNodes, cfMgr.ListExitNodes(initialSettings.ExitTransport))
+	activeExitID := resolveInitialExitID(persisted.ActiveExitID, allNodes)
 	prober := engine.NewDefaultProber(opts.RealNetworkProbe)
 	ctrl := engine.NewController(prober, persisted.TunEnabled, persisted.RoutingMode, activeExitID, opts.DemoMode)
 
 	if opts.DemoMode {
-		if err := statsStore.SeedDemoIfEmpty(time.Now(), orgs, nodes); err != nil {
+		if err := statsStore.SeedDemoIfEmpty(time.Now(), orgs, tsNodes); err != nil {
 			_ = statsStore.Close()
 			return nil, fmt.Errorf("daemon: seed demo stats: %w", err)
 		}
@@ -149,11 +159,6 @@ func NewServerWithOptions(opts Options) (*Server, error) {
 
 	coreAvailable, coreVersion, _ := engine.CoreStatus()
 	rt := engine.NewRuntime(opts.ClashAPIAddr)
-
-	initialSettings := persisted.Settings.Clone()
-	if normalized, normErr := engine.ValidateAndNormalizeSettings(initialSettings); normErr == nil {
-		initialSettings = normalized
-	}
 
 	s := &Server{
 		dataDir:          dataDir,
@@ -165,6 +170,8 @@ func NewServerWithOptions(opts Options) (*Server, error) {
 		cfgStore:         cfgStore,
 		stats:            statsStore,
 		tailnet:          coord,
+		cfRelays:         cfMgr,
+		cfOptimizer:      cfrelay.NewOptimizer(),
 		rules:            rulesMgr,
 		ctrl:             ctrl,
 		rt:               rt,
@@ -174,7 +181,7 @@ func NewServerWithOptions(opts Options) (*Server, error) {
 		stopCh:           make(chan struct{}),
 	}
 
-	if s.shouldManageSingBox() && persisted.TunEnabled && hasAnyOnlineNode(orgs, nodes) {
+	if s.shouldManageSingBox() && persisted.TunEnabled && hasAnyOnlineExit(orgs, tsNodes, cfMgr.List()) {
 		if err := s.applySingBoxRuntime(context.Background()); err != nil {
 			s.ctrl.SetTun(false)
 			s.cleanupServiceSystemProxy(initialSettings.MixedPort)
@@ -267,6 +274,13 @@ func (s *Server) buildRouter() *http.ServeMux {
 	mux.HandleFunc("GET /api/orgs/login/poll", s.handlePollOrgLogin)
 	mux.HandleFunc("POST /api/orgs/import-dir", s.handleImportOrgDir)
 
+	mux.HandleFunc("GET /api/cf-relays/presets", s.handleGetCFRelayPresets)
+	mux.HandleFunc("POST /api/cf-relays", s.handleUpsertCFRelay)
+	mux.HandleFunc("DELETE /api/cf-relays", s.handleDeleteCFRelay)
+	mux.HandleFunc("POST /api/cf-relays/import", s.handleImportCFRelays)
+	mux.HandleFunc("POST /api/cf-relays/export", s.handleExportCFRelays)
+	mux.HandleFunc("POST /api/cf-relays/optimize", s.handleOptimizeCFRelays)
+
 	mux.HandleFunc("PUT /api/settings", s.handleUpdateSettings)
 	mux.HandleFunc("GET /api/export", s.handleExportConfig)
 	mux.HandleFunc("POST /api/browser/open", s.handleOpenBrowser)
@@ -302,6 +316,7 @@ func (s *Server) applySingBoxRuntimeWithTun(ctx context.Context, exitID string, 
 		TunEnabled:   tunEnabled,
 		Orgs:         s.tailnet.ListOrgs(),
 		Nodes:        s.tailnet.ListExitNodes(),
+		CFRelays:     s.cfRelays.List(),
 		ActiveExitID: exitID,
 		Mode:         mode,
 		Rules:        s.rules.ListRules(),
@@ -393,19 +408,20 @@ func (s *Server) handleSetTun(w http.ResponseWriter, r *http.Request) {
 
 	if req.Enabled && s.shouldManageSingBox() {
 		orgs := s.tailnet.ListOrgs()
-		nodes := s.tailnet.ListExitNodes()
-		if !hasAnyOnlineNode(orgs, nodes) {
-			msg := "请先挂载包含在线出口节点的 Tailscale 组织"
+		tsNodes := s.tailnet.ListExitNodes()
+		cfNodes := s.cfRelays.List()
+		if !hasAnyOnlineExit(orgs, tsNodes, cfNodes) {
+			msg := "请先挂载 Tailscale 组织或添加至少一个可用的 CF 中转出口"
 			s.ctrl.SetBanner(&contract.BannerNotice{Kind: "rollback", Text: msg})
 			writeJSONError(w, http.StatusBadRequest, msg)
 			return
 		}
 		s.ensureActiveExitSelected()
 		_, mode, activeExitID, _, _ := s.ctrl.State()
-		activeNode, hasActive := findExitNodeByID(nodes, activeExitID)
+		activeNode, hasActive := findExitNodeByID(s.allExitNodes(), activeExitID)
 		activeLabel := resolveNodeLabel(activeNode, activeExitID)
 		if mode != contract.ModeDirect && hasActive && !activeNode.Online {
-			msg := fmt.Sprintf("当前出口节点 %s 已离线，无法开启%s，请切换其他在线节点或改用直连模式", activeLabel, modeLabel)
+			msg := fmt.Sprintf("当前出口节点 %s 已离线或停用，无法开启%s，请切换其他在线节点或改用直连模式", activeLabel, modeLabel)
 			s.ctrl.SetBanner(&contract.BannerNotice{Kind: "rollback", Text: msg})
 			writeJSONError(w, http.StatusBadRequest, msg)
 			return
@@ -425,7 +441,7 @@ func (s *Server) handleSetTun(w http.ResponseWriter, r *http.Request) {
 
 	if s.shouldManageSingBox() {
 		_, mode, activeExitID, _, _ := s.ctrl.State()
-		activeNode, _ := findExitNodeByID(s.tailnet.ListExitNodes(), activeExitID)
+		activeNode, _ := findExitNodeByID(s.allExitNodes(), activeExitID)
 		activeLabel := resolveNodeLabel(activeNode, activeExitID)
 
 		s.ctrl.SetTunPending(true)
@@ -559,7 +575,7 @@ func (s *Server) handleSwitchExit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	nodes := s.tailnet.ListExitNodes()
+	nodes := s.allExitNodes()
 	target, ok := findExitNodeByID(nodes, exitID)
 	if !ok {
 		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("未找到出口节点: %s", exitID))
@@ -594,7 +610,7 @@ func (s *Server) handleSwitchExit(w http.ResponseWriter, r *http.Request) {
 	// either outcome returns 200 with the latest DashboardSnapshot so the UI renders the banner.
 	activeID, probedIP, _, probeErr := s.ctrl.SwitchExitAndProbe(ctx, target, nodes, verifyIP, s.currentMixedProxyAddr())
 	if probeErr == nil && probedIP != "" {
-		s.tailnet.UpdateNodePublicIP(activeID, probedIP)
+		s.updateExitNodePublicIP(activeID, probedIP)
 	}
 	if probeErr != nil && s.shouldManageSingBox() && tunEnabled {
 		_ = s.applySingBoxRuntimeWithExit(context.Background(), activeID)
@@ -616,33 +632,76 @@ func (s *Server) handlePingExits(w http.ResponseWriter, r *http.Request) {
 
 	_, _, activeExitID, _, _ := s.ctrl.State()
 
-	// Plan B (non-disruptive ping): when sing-box is running, measure only the active exit endpoint
-	// through Clash API without stopping or restarting the core.
+	// Plan B (non-disruptive ping): when sing-box is running, measure active Tailscale endpoint
+	// and all enabled CF relay outbounds through Clash API without restarting the core.
 	if s.delayProbeFn != nil || (s.shouldManageSingBox() && s.rt != nil && s.rt.IsRunning()) {
-		nodes := s.tailnet.ListExitNodes()
-		if activeNode, ok := findExitNodeByID(nodes, activeExitID); ok && activeNode.Online && strings.TrimSpace(activeNode.OrgID) != "" {
-			probeFn := s.delayProbeFn
-			if probeFn == nil {
-				probeFn = s.rt.MeasureEndpointDelay
-			}
+		nodes := s.allExitNodes()
+		updatedAny := false
+		if activeNode, ok := findExitNodeByID(nodes, activeExitID); ok && activeNode.Online {
 			pingCtx, cancel := context.WithTimeout(r.Context(), 6*time.Second)
-			delayMs, err := probeFn(pingCtx, activeNode.OrgID)
+			var delayMs int
+			var err error
+			if activeNode.Source == contract.ExitSourceCFRelay {
+				if s.rt != nil && s.rt.IsRunning() {
+					delayMs, err = s.rt.MeasureOutboundDelay(pingCtx, cfrelay.OutboundTag(activeNode.ID))
+				}
+			} else if strings.TrimSpace(activeNode.OrgID) != "" {
+				probeFn := s.delayProbeFn
+				if probeFn == nil {
+					probeFn = s.rt.MeasureEndpointDelay
+				}
+				delayMs, err = probeFn(pingCtx, activeNode.OrgID)
+			}
 			cancel()
 			if err == nil && delayMs > 0 {
-				s.tailnet.UpdateNodeLatency(activeNode.ID, delayMs)
-				_ = s.saveState()
+				s.updateExitNodeLatency(activeNode.ID, delayMs)
+				updatedAny = true
 			}
+		}
+		if s.rt != nil && s.rt.IsRunning() {
+			for _, cfNode := range s.cfRelays.List() {
+				if !cfNode.Enabled || cfNode.ID == activeExitID {
+					continue
+				}
+				pingCtx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
+				delayMs, err := s.rt.MeasureOutboundDelay(pingCtx, cfrelay.OutboundTag(cfNode.ID))
+				cancel()
+				if err == nil && delayMs > 0 {
+					s.cfRelays.UpdateNodeLatency(cfNode.ID, delayMs)
+					updatedAny = true
+				}
+			}
+		}
+		if updatedAny {
+			_ = s.saveState()
 		}
 		s.writeSnapshot(w, contract.PeriodLive)
 		return
 	}
 
 	// When TUN/core is stopped, state directories are unlocked: run real DISCO hole-punch probes
-	// to refresh both direct/relay status and accurate latency across all authenticated organizations.
+	// on Tailscale orgs and direct TLS latency probes on enabled CF relay nodes.
 	if s.tunMu.TryLock() {
 		defer s.tunMu.Unlock()
 		if s.rt == nil || !s.rt.IsRunning() {
+			updatedAny := false
 			if updated, _ := s.tailnet.ProbeAllOrgsFromTsnet(r.Context()); updated {
+				updatedAny = true
+			}
+			transport := s.getSettings().ExitTransport
+			for _, cfNode := range s.cfRelays.List() {
+				if !cfNode.Enabled {
+					continue
+				}
+				pingCtx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
+				ms, _, err := cfrelay.ProbeDirectLatency(pingCtx, cfNode, transport)
+				cancel()
+				if err == nil && ms > 0 {
+					s.cfRelays.UpdateNodeLatency(cfNode.ID, ms)
+					updatedAny = true
+				}
+			}
+			if updatedAny {
 				_ = s.saveState()
 			}
 		}
@@ -779,7 +838,7 @@ func (s *Server) handleQuickRule(w http.ResponseWriter, r *http.Request) {
 	}
 
 	_, _, activeExitID, _, _ := s.ctrl.State()
-	activeExit, _ := findExitNodeByID(s.tailnet.ListExitNodes(), activeExitID)
+	activeExit, _ := findExitNodeByID(s.allExitNodes(), activeExitID)
 	conns := s.ctrl.ListConnections(activeExit)
 
 	var targetConn contract.LiveConnection
@@ -1018,7 +1077,7 @@ func (s *Server) handleRemoveOrg(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	remaining := s.tailnet.ListExitNodes()
+	remaining := s.allExitNodes()
 	if activeBelongsToRemoved || activeExitID == "" {
 		nextID := resolveInitialExitID("", remaining)
 		s.ctrl.SetActiveExitID(nextID)
@@ -1134,7 +1193,10 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		s.rules.ListRules(),
 		s.rules.ListProviders(),
 		normalized,
-		engine.ConfigOptions{RulesDir: filepath.Join(s.dataDir, "rules")},
+		engine.ConfigOptions{
+			RulesDir: filepath.Join(s.dataDir, "rules"),
+			CFRelays: s.cfRelays.List(),
+		},
 	); err != nil {
 		writeJSONError(w, http.StatusBadRequest, err.Error())
 		return
@@ -1249,7 +1311,7 @@ func (s *Server) probeAndSavePublicIPAsync(exitID string) {
 	if !tunEnabled || mode == contract.ModeDirect || activeExitID != exitID {
 		return
 	}
-	nodes := s.tailnet.ListExitNodes()
+	nodes := s.allExitNodes()
 	target, ok := findExitNodeByID(nodes, exitID)
 	if !ok {
 		return
@@ -1271,7 +1333,7 @@ func (s *Server) probeAndSavePublicIPAsync(exitID string) {
 	if !tunAfter || modeAfter == contract.ModeDirect || activeAfter != exitID {
 		return
 	}
-	s.tailnet.UpdateNodePublicIP(exitID, ip)
+	s.updateExitNodePublicIP(exitID, ip)
 	_ = s.saveState()
 }
 
@@ -1330,13 +1392,33 @@ func (s *Server) reloadRuntimeIfRunning(ctx context.Context) error {
 
 func (s *Server) ensureActiveExitSelected() {
 	_, _, activeExitID, _, _ := s.ctrl.State()
-	nodes := s.tailnet.ListExitNodes()
+	nodes := s.allExitNodes()
 	if activeExitID != "" {
 		if _, ok := findExitNodeByID(nodes, activeExitID); ok {
 			return
 		}
 	}
 	s.ctrl.SetActiveExitID(resolveInitialExitID("", nodes))
+}
+
+func (s *Server) allExitNodes() []contract.ExitNode {
+	return mergeExitNodes(s.tailnet.ListExitNodes(), s.cfRelays.ListExitNodes(s.getSettings().ExitTransport))
+}
+
+func (s *Server) updateExitNodePublicIP(exitID, ip string) {
+	if cfrelay.IsCFRelayID(exitID) {
+		s.cfRelays.UpdateNodePublicIP(exitID, ip)
+		return
+	}
+	s.tailnet.UpdateNodePublicIP(exitID, ip)
+}
+
+func (s *Server) updateExitNodeLatency(exitID string, latencyMs int) {
+	if cfrelay.IsCFRelayID(exitID) {
+		s.cfRelays.UpdateNodeLatency(exitID, latencyMs)
+		return
+	}
+	s.tailnet.UpdateNodeLatency(exitID, latencyMs)
 }
 
 func (s *Server) writeSnapshot(w http.ResponseWriter, period contract.TrafficPeriodKey) {
@@ -1354,8 +1436,10 @@ func (s *Server) buildSnapshot(period contract.TrafficPeriodKey) (contract.Dashb
 	}
 
 	tunEnabled, mode, activeExitID, verifyingID, banner := s.ctrl.State()
+	settings := s.getSettings()
 	orgs := s.tailnet.ListOrgs()
-	nodes := s.tailnet.ListExitNodes()
+	cfRelays := s.cfRelays.List()
+	nodes := mergeExitNodes(s.tailnet.ListExitNodes(), s.cfRelays.ListExitNodes(settings.ExitTransport))
 	activeExit, _ := findExitNodeByID(nodes, activeExitID)
 
 	ruleList := s.rules.ListRules()
@@ -1367,8 +1451,15 @@ func (s *Server) buildSnapshot(period contract.TrafficPeriodKey) (contract.Dashb
 		runningApps = []contract.RunningApp{}
 	}
 
-	settings := s.getSettings()
-	traffic, err := s.stats.QueryReport(time.Now(), period, orgs, nodes)
+	statsOrgs := orgs
+	if len(cfRelays) > 0 {
+		statsOrgs = append(append([]contract.Organization(nil), orgs...), contract.Organization{
+			ID:      cfrelay.CFRelayOrgID,
+			Name:    cfrelay.CFRelayOrgName,
+			Account: "Cloudflare Edge",
+		})
+	}
+	traffic, err := s.stats.QueryReport(time.Now(), period, statsOrgs, nodes)
 	if err != nil {
 		return contract.DashboardSnapshot{}, err
 	}
@@ -1384,6 +1475,7 @@ func (s *Server) buildSnapshot(period contract.TrafficPeriodKey) (contract.Dashb
 		VerifyingExitID: verifyingID,
 		BannerNotice:    banner,
 		Orgs:            nonNilOrgs(orgs),
+		CFRelays:        nonNilCFRelays(cfRelays),
 		ExitNodes:       nonNilNodes(nodes),
 		Rules:           nonNilRules(ruleList),
 		Providers:       nonNilProviders(providers),
@@ -1410,6 +1502,7 @@ func (s *Server) saveState() error {
 		RoutingMode:  mode,
 		ActiveExitID: activeExitID,
 		Orgs:         s.tailnet.ListOrgs(),
+		CFRelays:     s.cfRelays.List(),
 		ExitNodes:    s.tailnet.ListExitNodes(),
 		CustomRules:  s.rules.CustomRules(),
 		Providers:    s.rules.ListProviders(),
@@ -1444,7 +1537,7 @@ func (s *Server) sampleDemoTick(now time.Time) {
 		return
 	}
 
-	nodes := s.tailnet.ListExitNodes()
+	nodes := s.allExitNodes()
 	active, ok := findExitNodeByID(nodes, activeExitID)
 	if !ok && len(nodes) > 0 {
 		active = nodes[0]
@@ -1464,7 +1557,7 @@ func (s *Server) sampleDemoTick(now time.Time) {
 
 func (s *Server) sampleRealTick(now time.Time) {
 	tunEnabled, mode, activeExitID, _, _ := s.ctrl.State()
-	nodes := s.tailnet.ListExitNodes()
+	nodes := s.allExitNodes()
 	active, ok := findExitNodeByID(nodes, activeExitID)
 	if !ok && len(nodes) > 0 {
 		active = nodes[0]
@@ -1502,7 +1595,10 @@ func (s *Server) sampleRealTick(now time.Time) {
 	entries := make([]stats.NodeTrafficEntry, 0, len(delta.ByOrg))
 	for _, usage := range delta.ByOrg {
 		orgID := usage.OrgID
-		nodeID := resolveNodeIDForOrg(orgID, active, nodes)
+		nodeID := strings.TrimSpace(usage.NodeID)
+		if nodeID == "" {
+			nodeID = resolveNodeIDForOrg(orgID, active, nodes)
+		}
 		if nodeID == "" {
 			orgID = active.OrgID
 			nodeID = active.ID
@@ -1558,6 +1654,22 @@ func matchConflictingSingBoxProcess(apps []contract.RunningApp, ownBin string) (
 		return app.Process, isOwn
 	}
 	return "", false
+}
+
+func mergeExitNodes(tsNodes, cfNodes []contract.ExitNode) []contract.ExitNode {
+	out := make([]contract.ExitNode, 0, len(tsNodes)+len(cfNodes))
+	out = append(out, tsNodes...)
+	out = append(out, cfNodes...)
+	return out
+}
+
+func hasAnyOnlineExit(orgs []contract.Organization, tsNodes []contract.ExitNode, cfNodes []contract.CFRelayNode) bool {
+	for _, r := range cfNodes {
+		if r.Enabled {
+			return true
+		}
+	}
+	return hasAnyOnlineNode(orgs, tsNodes)
 }
 
 func hasAnyOnlineNode(orgs []contract.Organization, nodes []contract.ExitNode) bool {
@@ -1723,6 +1835,13 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 func nonNilOrgs(items []contract.Organization) []contract.Organization {
 	if items == nil {
 		return []contract.Organization{}
+	}
+	return items
+}
+
+func nonNilCFRelays(items []contract.CFRelayNode) []contract.CFRelayNode {
+	if items == nil {
+		return []contract.CFRelayNode{}
 	}
 	return items
 }

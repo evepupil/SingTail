@@ -20,6 +20,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/singtail/singtail/internal/cfrelay"
 	"github.com/singtail/singtail/internal/contract"
 )
 
@@ -38,11 +39,17 @@ type RuntimeApplyRequest struct {
 	TunEnabled   bool
 	Orgs         []contract.Organization
 	Nodes        []contract.ExitNode
+	CFRelays     []contract.CFRelayNode
 	ActiveExitID string
 	Mode         contract.RoutingMode
 	Rules        []contract.Rule
 	Providers    []contract.RuleProvider
 	Settings     contract.SystemSettings
+}
+
+func isManagedExitOutboundTag(tag string) bool {
+	trimmed := strings.TrimSpace(tag)
+	return strings.HasPrefix(trimmed, "ep-") || strings.HasPrefix(trimmed, cfrelay.OutboundTagPrefix)
 }
 
 // ClashConnTraffic captures cumulative byte counters and outbound chains for one active connection.
@@ -61,19 +68,33 @@ func (c ClashConnTraffic) IsExitNode() bool {
 	}
 	for _, ch := range c.Chains {
 		trimmed := strings.TrimSpace(ch)
-		if strings.HasPrefix(trimmed, "ep-") || trimmed == defaultExitTag {
+		if isManagedExitOutboundTag(trimmed) || trimmed == defaultExitTag {
 			return true
 		}
 	}
 	return false
 }
 
-// ExitOrgID extracts the Tailscale organization ID from ep-<orgID> chains when present.
+// ExitOrgID extracts the organization or virtual CF relay group ID from outbound chains when present.
 func (c ClashConnTraffic) ExitOrgID() string {
 	for _, ch := range c.Chains {
 		trimmed := strings.TrimSpace(ch)
 		if strings.HasPrefix(trimmed, "ep-") {
 			return strings.TrimPrefix(trimmed, "ep-")
+		}
+		if strings.HasPrefix(trimmed, cfrelay.OutboundTagPrefix) {
+			return cfrelay.CFRelayOrgID
+		}
+	}
+	return ""
+}
+
+// ExitNodeID extracts a specific CF relay node ID from outbound chains when present.
+func (c ClashConnTraffic) ExitNodeID() string {
+	for _, ch := range c.Chains {
+		trimmed := strings.TrimSpace(ch)
+		if strings.HasPrefix(trimmed, cfrelay.OutboundTagPrefix) {
+			return trimmed
 		}
 	}
 	return ""
@@ -226,7 +247,7 @@ func (r *Runtime) ApplyRuntime(ctx context.Context, req RuntimeApplyRequest) err
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if !req.TunEnabled || !hasOnlineExitNode(req.Orgs, req.Nodes) {
+	if !req.TunEnabled || !hasOnlineExitNode(req.Orgs, req.Nodes, req.CFRelays) {
 		return r.stopLocked()
 	}
 	verifyStartupExit := req.Mode != contract.ModeDirect
@@ -271,6 +292,7 @@ func (r *Runtime) ApplyRuntime(ctx context.Context, req RuntimeApplyRequest) err
 			RulesDir:     rulesDir,
 			ClashAPIAddr: r.ClashAPIAddr(),
 			TargetGOOS:   runtime.GOOS,
+			CFRelays:     req.CFRelays,
 		},
 	)
 	if err != nil {
@@ -315,6 +337,7 @@ func (r *Runtime) ApplyRuntime(ctx context.Context, req RuntimeApplyRequest) err
 			ClashAPIAddr:  r.ClashAPIAddr(),
 			TargetGOOS:    runtime.GOOS,
 			EndpointPorts: endpointPortMap,
+			CFRelays:      req.CFRelays,
 		},
 	)
 	if err != nil {
@@ -325,12 +348,17 @@ func (r *Runtime) ApplyRuntime(ctx context.Context, req RuntimeApplyRequest) err
 	}
 
 	if r.transportGuard != nil {
-		if err := r.transportGuard.Apply(ctx, binPath, normalizedSettings.ExitTransport, listenPorts); err != nil {
-			return err
-		}
-		if checker, ok := r.transportGuard.(transportGuardWarningChecker); ok {
-			r.transportGuardWarning = checker.CheckWarning(ctx, normalizedSettings.ExitTransport)
+		if len(listenPorts) > 0 {
+			if err := r.transportGuard.Apply(ctx, binPath, normalizedSettings.ExitTransport, listenPorts); err != nil {
+				return err
+			}
+			if checker, ok := r.transportGuard.(transportGuardWarningChecker); ok {
+				r.transportGuardWarning = checker.CheckWarning(ctx, normalizedSettings.ExitTransport)
+			} else {
+				r.transportGuardWarning = ""
+			}
 		} else {
+			_ = r.transportGuard.Clear(ctx)
 			r.transportGuardWarning = ""
 		}
 	} else {
@@ -377,8 +405,8 @@ func (r *Runtime) ApplyRuntime(ctx context.Context, req RuntimeApplyRequest) err
 		_ = r.stopLocked()
 		return err
 	}
-	expectedExit := resolveDefaultSelectorOutbound(req.Orgs, req.Nodes, req.ActiveExitID)
-	if strings.HasPrefix(expectedExit, "ep-") {
+	expectedExit := resolveDefaultSelectorOutbound(req.Orgs, req.Nodes, req.CFRelays, req.ActiveExitID)
+	if isManagedExitOutboundTag(expectedExit) {
 		if err := selectClashOutbound(readyCtx, clashBaseURL, expectedExit); err != nil {
 			_ = r.stopLocked()
 			return err
@@ -576,6 +604,16 @@ const clashDelayTimeout = 4 * time.Second
 // MeasureEndpointDelay queries the live Clash API to measure round-trip latency through an
 // organization's active Tailscale endpoint without restarting sing-box or disrupting traffic.
 func (r *Runtime) MeasureEndpointDelay(ctx context.Context, orgID string) (int, error) {
+	cleanOrg := strings.TrimSpace(orgID)
+	if cleanOrg == "" {
+		return 0, errors.New("组织 ID 不能为空")
+	}
+	return r.MeasureOutboundDelay(ctx, "ep-"+cleanOrg)
+}
+
+// MeasureOutboundDelay queries the live Clash API to measure round-trip latency through any
+// managed outbound tag (ep-<orgID> or cf-<relayID>) without disrupting traffic.
+func (r *Runtime) MeasureOutboundDelay(ctx context.Context, outboundTag string) (int, error) {
 	if r == nil || !r.IsRunning() {
 		return 0, errors.New("网络内核未运行")
 	}
@@ -583,7 +621,7 @@ func (r *Runtime) MeasureEndpointDelay(ctx context.Context, orgID string) (int, 
 		ctx = context.Background()
 	}
 	client := &http.Client{Timeout: clashDelayTimeout + time.Second}
-	return measureClashEndpointDelay(ctx, client, buildClashBaseURL(r.ClashAPIAddr()), orgID, clashDelayProbeURLs[:])
+	return measureClashOutboundDelay(ctx, client, buildClashBaseURL(r.ClashAPIAddr()), outboundTag, clashDelayProbeURLs[:])
 }
 
 func measureClashEndpointDelay(
@@ -597,6 +635,20 @@ func measureClashEndpointDelay(
 	if cleanOrg == "" {
 		return 0, errors.New("组织 ID 不能为空")
 	}
+	return measureClashOutboundDelay(ctx, client, clashBaseURL, "ep-"+cleanOrg, probeURLs)
+}
+
+func measureClashOutboundDelay(
+	ctx context.Context,
+	client *http.Client,
+	clashBaseURL string,
+	outboundTag string,
+	probeURLs []string,
+) (int, error) {
+	cleanTag := strings.TrimSpace(outboundTag)
+	if cleanTag == "" {
+		return 0, errors.New("出口标识不能为空")
+	}
 	if client == nil {
 		client = &http.Client{Timeout: clashDelayTimeout + time.Second}
 	}
@@ -604,8 +656,7 @@ func measureClashEndpointDelay(
 		probeURLs = clashDelayProbeURLs[:]
 	}
 
-	epTag := "ep-" + cleanOrg
-	endpointPath := strings.TrimRight(clashBaseURL, "/") + "/proxies/" + url.PathEscape(epTag) + "/delay"
+	endpointPath := strings.TrimRight(clashBaseURL, "/") + "/proxies/" + url.PathEscape(cleanTag) + "/delay"
 
 	var lastErr error
 	for _, targetURL := range probeURLs {
@@ -652,7 +703,7 @@ func (r *Runtime) IsExitRouteActive(ctx context.Context) bool {
 	var selector struct {
 		Now string `json:"now"`
 	}
-	return readClashProbeJSON(ctx, client, clashURL+"/proxies/"+url.PathEscape(defaultExitTag), &selector) && strings.HasPrefix(selector.Now, "ep-")
+	return readClashProbeJSON(ctx, client, clashURL+"/proxies/"+url.PathEscape(defaultExitTag), &selector) && isManagedExitOutboundTag(selector.Now)
 }
 
 // FindSingBoxBinary locates the bundled or system sing-box executable.
@@ -938,7 +989,14 @@ func buildClashBaseURL(addr string) string {
 	return "http://" + strings.TrimRight(trimmed, "/")
 }
 
-func hasOnlineExitNode(orgs []contract.Organization, nodes []contract.ExitNode) bool {
+func hasOnlineExitNode(orgs []contract.Organization, nodes []contract.ExitNode, cfRelays []contract.CFRelayNode) bool {
+	for _, r := range cfRelays {
+		if r.Enabled {
+			if _, err := cfrelay.ValidateAndNormalize(r); err == nil {
+				return true
+			}
+		}
+	}
 	if len(orgs) == 0 || len(nodes) == 0 {
 		return false
 	}

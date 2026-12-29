@@ -93,8 +93,8 @@ func (m *desktopRuntime) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	shouldSyncAfter := (r.Method == http.MethodPost && (r.URL.Path == "/api/tun" || r.URL.Path == "/api/orgs")) ||
-		(r.Method == http.MethodDelete && r.URL.Path == "/api/orgs") ||
+	shouldSyncAfter := (r.Method == http.MethodPost && (r.URL.Path == "/api/tun" || r.URL.Path == "/api/orgs" || r.URL.Path == "/api/cf-relays")) ||
+		(r.Method == http.MethodDelete && (r.URL.Path == "/api/orgs" || r.URL.Path == "/api/cf-relays")) ||
 		(r.Method == http.MethodPut && r.URL.Path == "/api/settings")
 
 	(*h).ServeHTTP(w, r)
@@ -124,10 +124,10 @@ func (m *desktopRuntime) needsPrivilegeBeforeTun(r *http.Request) bool {
 		return false
 	}
 
-	// Mixed proxy mode without single-stack firewall rules works without UAC elevation.
+	// Mixed proxy mode works without UAC elevation unless Tailscale single-stack firewall rules are active.
 	if snap, snapErr := m.fetchCurrentSnapshot(); snapErr == nil {
 		if snap.Settings.ProxyMode == contract.ProxyModeMixed &&
-			(snap.Settings.ExitTransport == "" || snap.Settings.ExitTransport == contract.TransportAuto) {
+			(len(snap.Orgs) == 0 || snap.Settings.ExitTransport == "" || snap.Settings.ExitTransport == contract.TransportAuto) {
 			return false
 		}
 	}
@@ -165,7 +165,7 @@ func (m *desktopRuntime) needsPrivilegeBeforeSettings(r *http.Request) bool {
 	if wantTransport == "" {
 		wantTransport = snap.Settings.ExitTransport
 	}
-	return wantMode == contract.ProxyModeTun || (wantTransport != "" && wantTransport != contract.TransportAuto)
+	return wantMode == contract.ProxyModeTun || (len(snap.Orgs) > 0 && wantTransport != "" && wantTransport != contract.TransportAuto)
 }
 
 func (m *desktopRuntime) handleSettingsWithAutoElevate(w http.ResponseWriter, r *http.Request) {

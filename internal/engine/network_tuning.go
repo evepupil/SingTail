@@ -206,7 +206,7 @@ func normalizeCIDRList(raw []string) ([]string, error) {
 	return out, nil
 }
 
-func buildTunExcludeAddresses(settings contract.SystemSettings) ([]string, error) {
+func buildTunExcludeAddresses(settings contract.SystemSettings, extraCIDRs ...[]string) ([]string, error) {
 	customCIDRs, err := normalizeCIDRList(settings.TunExcludeCIDRs)
 	if err != nil {
 		return nil, err
@@ -234,6 +234,11 @@ func buildTunExcludeAddresses(settings contract.SystemSettings) ([]string, error
 
 	for _, cidr := range customCIDRs {
 		appendUnique(cidr)
+	}
+	for _, group := range extraCIDRs {
+		for _, cidr := range group {
+			appendUnique(cidr)
+		}
 	}
 	return out, nil
 }
@@ -345,6 +350,7 @@ func buildDNSConfig(
 	ruleSets []map[string]any,
 	availableRuleSets map[string]bool,
 	settings contract.SystemSettings,
+	cfDirectDomains ...[]string,
 ) (singBoxDNS, error) {
 	effectiveCnDNS := strings.TrimSpace(settings.CnDNSServer)
 	bootstrapIP := defaultBootstrapDNSIP
@@ -407,6 +413,19 @@ func buildDNSConfig(
 	dnsRules = appendDNSServerRule(dnsRules, map[string]any{"clash_mode": "Direct"}, dnsCNTag, directIPv4Only)
 	dnsRules = appendDNSServerRule(dnsRules, map[string]any{"clash_mode": "Global"}, dnsProxyTag, true)
 	dnsRules = appendDNSServerRule(dnsRules, map[string]any{"domain_suffix": []string{"tailscale.com", "tailscale.io"}}, dnsCNTag, tailscaleControlIPv4Only)
+
+	// Resolve CF relay preferred domains via domestic DNS so GeoDNS optimization returns local China ISP edge IPs.
+	var relayDomains []string
+	for _, grp := range cfDirectDomains {
+		for _, d := range grp {
+			if trimmed := strings.TrimSpace(d); trimmed != "" {
+				relayDomains = append(relayDomains, trimmed)
+			}
+		}
+	}
+	if len(relayDomains) > 0 {
+		dnsRules = appendDNSServerRule(dnsRules, map[string]any{"domain": relayDomains}, dnsCNTag, tailscaleControlIPv4Only)
+	}
 
 	// Mirror user domain and geosite rules so custom direct/exit domains resolve on the matching DNS server.
 	for _, r := range rules {

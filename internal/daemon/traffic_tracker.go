@@ -14,9 +14,10 @@ type connCounter struct {
 	up   int64
 }
 
-// ExitOrgUsage represents attributed upload and download byte increments for one Tailscale organization.
+// ExitOrgUsage represents attributed upload and download byte increments for one Tailscale organization or CF relay node.
 type ExitOrgUsage struct {
 	OrgID     string
+	NodeID    string
 	DownBytes int64
 	UpBytes   int64
 }
@@ -85,18 +86,24 @@ func (t *TrafficDeltaTracker) Compute(mode contract.RoutingMode, defaultOrgID st
 		trackedNonExitDown, trackedNonExitUp int64
 		activeExitConns, activeNonExitConns  int
 	)
-	orgDown := make(map[string]int64)
-	orgUp := make(map[string]int64)
-	orgOrder := make([]string, 0, 2)
-	ensureOrg := func(id string) {
-		if id == "" {
-			id = defaultOrgID
+	type usageKey struct {
+		orgID  string
+		nodeID string
+	}
+	orgDown := make(map[usageKey]int64)
+	orgUp := make(map[usageKey]int64)
+	orgOrder := make([]usageKey, 0, 2)
+	ensureKey := func(orgID, nodeID string) usageKey {
+		if orgID == "" {
+			orgID = defaultOrgID
 		}
-		if _, exists := orgDown[id]; !exists {
-			if _, upExists := orgUp[id]; !upExists {
-				orgOrder = append(orgOrder, id)
+		k := usageKey{orgID: orgID, nodeID: nodeID}
+		if _, exists := orgDown[k]; !exists {
+			if _, upExists := orgUp[k]; !upExists {
+				orgOrder = append(orgOrder, k)
 			}
 		}
+		return k
 	}
 
 	for _, c := range snap.ConnTraffic {
@@ -115,12 +122,13 @@ func (t *TrafficDeltaTracker) Compute(mode contract.RoutingMode, defaultOrgID st
 			trackedExitDown += dd
 			trackedExitUp += du
 			oid := c.ExitOrgID()
+			nid := c.ExitNodeID()
 			if oid == "" {
 				oid = defaultOrgID
 			}
-			ensureOrg(oid)
-			orgDown[oid] += dd
-			orgUp[oid] += du
+			k := ensureKey(oid, nid)
+			orgDown[k] += dd
+			orgUp[k] += du
 		} else {
 			activeNonExitConns++
 			trackedNonExitDown += dd
@@ -165,18 +173,30 @@ func (t *TrafficDeltaTracker) Compute(mode contract.RoutingMode, defaultOrgID st
 	totalExitUp := clampInt64(trackedExitUp+untrackedExitUp, 0, globalUpDelta)
 
 	if totalExitDown > trackedExitDown || totalExitUp > trackedExitUp {
-		targetOrg := dominantOrg(orgOrder, orgDown, orgUp, defaultOrgID)
-		ensureOrg(targetOrg)
-		orgDown[targetOrg] += maxInt64(0, totalExitDown-trackedExitDown)
-		orgUp[targetOrg] += maxInt64(0, totalExitUp-trackedExitUp)
+		bestKey := usageKey{orgID: defaultOrgID}
+		var bestBytes int64 = -1
+		for _, k := range orgOrder {
+			sum := orgDown[k] + orgUp[k]
+			if sum > bestBytes {
+				bestBytes = sum
+				bestKey = k
+			}
+		}
+		if bestKey.orgID == "" && len(orgOrder) > 0 {
+			bestKey = orgOrder[0]
+		}
+		k := ensureKey(bestKey.orgID, bestKey.nodeID)
+		orgDown[k] += maxInt64(0, totalExitDown-trackedExitDown)
+		orgUp[k] += maxInt64(0, totalExitUp-trackedExitUp)
 	}
 
 	byOrg := make([]ExitOrgUsage, 0, len(orgOrder))
-	for _, oid := range orgOrder {
-		d, u := orgDown[oid], orgUp[oid]
+	for _, k := range orgOrder {
+		d, u := orgDown[k], orgUp[k]
 		if d > 0 || u > 0 {
 			byOrg = append(byOrg, ExitOrgUsage{
-				OrgID:     oid,
+				OrgID:     k.orgID,
+				NodeID:    k.nodeID,
 				DownBytes: d,
 				UpBytes:   u,
 			})
@@ -256,22 +276,6 @@ func deltaCounter(curr, prev int64, reset bool) int64 {
 		return maxInt64(0, curr)
 	}
 	return curr - prev
-}
-
-func dominantOrg(order []string, down, up map[string]int64, fallback string) string {
-	bestOrg := fallback
-	var bestBytes int64 = -1
-	for _, oid := range order {
-		sum := down[oid] + up[oid]
-		if sum > bestBytes {
-			bestBytes = sum
-			bestOrg = oid
-		}
-	}
-	if bestOrg == "" && len(order) > 0 {
-		return order[0]
-	}
-	return bestOrg
 }
 
 func maxInt64(a, b int64) int64 {

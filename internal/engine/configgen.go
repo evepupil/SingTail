@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/singtail/singtail/internal/cfrelay"
 	"github.com/singtail/singtail/internal/contract"
 )
 
@@ -36,6 +37,7 @@ type ConfigOptions struct {
 	ClashAPIAddr  string
 	TargetGOOS    string
 	EndpointPorts map[string]uint16
+	CFRelays      []contract.CFRelayNode
 }
 
 type singBoxConfig struct {
@@ -130,12 +132,14 @@ func GenerateSingBoxConfigWithOptions(
 	dataDir := strings.TrimSpace(opts.DataDir)
 
 	endpoints, epTags, activeOrgID, _ := buildOrgEndpoints(orgs, nodes, activeExitID, normalizedSettings.ExitTransport, opts.EndpointPorts)
+	cfOutbounds, cfTags, cfBypassCIDRs, cfBypassDomains := buildCFRelayOutbounds(opts.CFRelays, normalizedSettings.ExitTransport)
 
-	selectorOutbounds := make([]string, 0, len(epTags)+1)
+	selectorOutbounds := make([]string, 0, len(epTags)+len(cfTags)+1)
 	selectorOutbounds = append(selectorOutbounds, epTags...)
+	selectorOutbounds = append(selectorOutbounds, cfTags...)
 	selectorOutbounds = append(selectorOutbounds, directTag)
 
-	selectedDefault := selectDefaultOutbound(epTags, activeOrgID, selectorOutbounds[0])
+	selectedDefault := selectDefaultOutbound(epTags, cfTags, activeOrgID, activeExitID, selectorOutbounds[0])
 
 	outbounds := []map[string]any{
 		{
@@ -150,6 +154,7 @@ func GenerateSingBoxConfigWithOptions(
 			"tag":  directTag,
 		},
 	}
+	outbounds = append(outbounds, cfOutbounds...)
 
 	if normalizedSettings.FallbackProxyEnabled {
 		proxyOutbound, err := buildFallbackProxyOutbound(normalizedSettings.FallbackProxyAddr)
@@ -172,7 +177,7 @@ func GenerateSingBoxConfigWithOptions(
 	if normalizedSettings.ProxyMode == contract.ProxyModeMixed {
 		inbounds = []map[string]any{mixedInbound}
 	} else {
-		excludeAddrs, err := buildTunExcludeAddresses(normalizedSettings)
+		excludeAddrs, err := buildTunExcludeAddresses(normalizedSettings, cfBypassCIDRs)
 		if err != nil {
 			return nil, err
 		}
@@ -195,12 +200,12 @@ func GenerateSingBoxConfigWithOptions(
 		inbounds = []map[string]any{tunInbound, mixedInbound}
 	}
 
-	dnsCfg, err := buildDNSConfig(mode, rules, ruleSets, availableRuleSets, normalizedSettings)
+	dnsCfg, err := buildDNSConfig(mode, rules, ruleSets, availableRuleSets, normalizedSettings, cfBypassDomains)
 	if err != nil {
 		return nil, err
 	}
 
-	routeRules, finalOutbound := buildRouteRules(mode, nodes, rules, ruleSets, normalizedSettings, availableRuleSets)
+	routeRules, finalOutbound := buildRouteRules(mode, nodes, cfBypassCIDRs, rules, ruleSets, normalizedSettings, availableRuleSets)
 
 	logCfg := singBoxLog{
 		Level:     "warn",
@@ -369,7 +374,83 @@ func buildOrgEndpoints(
 	return endpoints, epTags, activeOrgID, listenPorts
 }
 
-func selectDefaultOutbound(epTags []string, activeOrgID, fallback string) string {
+func buildCFRelayOutbounds(
+	relays []contract.CFRelayNode,
+	transport contract.ExitTransportMode,
+) (outbounds []map[string]any, tags []string, bypassCIDRs []string, bypassDomains []string) {
+	if len(relays) == 0 {
+		return nil, nil, nil, nil
+	}
+
+	seenTag := make(map[string]bool, len(relays))
+	seenCIDR := make(map[string]bool)
+	seenDomain := make(map[string]bool)
+
+	addCIDR := func(raw string) {
+		ip := net.ParseIP(strings.TrimSpace(raw))
+		if ip == nil || ip.IsLoopback() || ip.IsUnspecified() || ip.IsPrivate() {
+			return
+		}
+		cidr := ip.String() + "/32"
+		if ip.To4() == nil {
+			cidr = ip.String() + "/128"
+		}
+		if !seenCIDR[cidr] {
+			seenCIDR[cidr] = true
+			bypassCIDRs = append(bypassCIDRs, cidr)
+		}
+	}
+	addDomain := func(raw string) {
+		cleaned, kind := cfrelay.ClassifyEndpoint(raw)
+		if kind == "domain" && cleaned != "" && !seenDomain[cleaned] {
+			seenDomain[cleaned] = true
+			bypassDomains = append(bypassDomains, cleaned)
+		}
+	}
+
+	for _, raw := range relays {
+		if !raw.Enabled {
+			continue
+		}
+		norm, err := cfrelay.ValidateAndNormalize(raw)
+		if err != nil {
+			continue
+		}
+		tag := cfrelay.OutboundTag(norm.ID)
+		if tag == "" || seenTag[tag] {
+			continue
+		}
+		seenTag[tag] = true
+
+		resolved := cfrelay.ResolveTargetAddress(norm, transport)
+		outbounds = append(outbounds, cfrelay.BuildSingBoxOutboundMap(norm, tag, resolved.Server, resolved.ResolverStrategy, dnsCNTag))
+		tags = append(tags, tag)
+
+		if resolved.IsDomain {
+			addDomain(resolved.Server)
+		} else {
+			addCIDR(resolved.Server)
+		}
+		addCIDR(norm.PreferredIPv4)
+		addCIDR(norm.PreferredIPv6)
+		addDomain(norm.PreferredIPv4)
+		addDomain(norm.PreferredIPv6)
+		if resolved.Server == norm.ServerName {
+			addDomain(norm.ServerName)
+		}
+	}
+	return outbounds, tags, bypassCIDRs, bypassDomains
+}
+
+func selectDefaultOutbound(epTags, cfTags []string, activeOrgID, activeExitID, fallback string) string {
+	if cfrelay.IsCFRelayID(activeExitID) {
+		wantedTag := cfrelay.OutboundTag(activeExitID)
+		for _, tag := range cfTags {
+			if tag == wantedTag {
+				return wantedTag
+			}
+		}
+	}
 	if activeOrgID != "" {
 		wantedTag := "ep-" + activeOrgID
 		for _, tag := range epTags {
@@ -381,12 +462,16 @@ func selectDefaultOutbound(epTags []string, activeOrgID, fallback string) string
 	return fallback
 }
 
-func resolveDefaultSelectorOutbound(orgs []contract.Organization, nodes []contract.ExitNode, activeExitID string) string {
+func resolveDefaultSelectorOutbound(orgs []contract.Organization, nodes []contract.ExitNode, cfRelays []contract.CFRelayNode, activeExitID string) string {
 	_, epTags, activeOrgID, _ := buildOrgEndpoints(orgs, nodes, activeExitID, contract.TransportAuto, nil)
-	if len(epTags) == 0 {
+	_, cfTags, _, _ := buildCFRelayOutbounds(cfRelays, contract.TransportAuto)
+	allTags := make([]string, 0, len(epTags)+len(cfTags))
+	allTags = append(allTags, epTags...)
+	allTags = append(allTags, cfTags...)
+	if len(allTags) == 0 {
 		return directTag
 	}
-	return selectDefaultOutbound(epTags, activeOrgID, epTags[0])
+	return selectDefaultOutbound(epTags, cfTags, activeOrgID, activeExitID, allTags[0])
 }
 
 func sanitizeEndpointHostname(raw string) string {
@@ -540,6 +625,7 @@ func collectExitPublicCIDRs(nodes []contract.ExitNode) []string {
 func buildRouteRules(
 	mode contract.RoutingMode,
 	nodes []contract.ExitNode,
+	cfBypassCIDRs []string,
 	rules []contract.Rule,
 	ruleSets []map[string]any,
 	settings contract.SystemSettings,
@@ -560,9 +646,22 @@ func buildRouteRules(
 		},
 	}
 
-	if exitCIDRs := collectExitPublicCIDRs(nodes); len(exitCIDRs) > 0 {
+	bypassCIDRs := collectExitPublicCIDRs(nodes)
+	if len(cfBypassCIDRs) > 0 {
+		seen := make(map[string]bool, len(bypassCIDRs))
+		for _, c := range bypassCIDRs {
+			seen[c] = true
+		}
+		for _, c := range cfBypassCIDRs {
+			if !seen[c] {
+				seen[c] = true
+				bypassCIDRs = append(bypassCIDRs, c)
+			}
+		}
+	}
+	if len(bypassCIDRs) > 0 {
 		routeRules = append(routeRules, map[string]any{
-			"ip_cidr":  exitCIDRs,
+			"ip_cidr":  bypassCIDRs,
 			"outbound": directTag,
 		})
 	}

@@ -122,7 +122,7 @@ func checkExitEgress(
 	if !readClashProbeJSON(ctx, client, groupURL, &selector) {
 		return false, "未能读取默认出口状态"
 	}
-	if !strings.HasPrefix(selector.Now, "ep-") {
+	if !isManagedExitOutboundTag(selector.Now) {
 		return false, fmt.Sprintf("默认出口当前指向 %s", selector.Now)
 	}
 
@@ -134,7 +134,7 @@ func checkExitEgress(
 		Delay int `json:"delay"`
 	}
 	if !readClashProbeJSON(ctx, client, groupURL+"/delay?"+query.Encode(), &result) || result.Delay <= 0 {
-		return false, "Tailscale 出口暂未连通"
+		return false, "出口节点暂未连通"
 	}
 
 	if strings.TrimSpace(mixedProxyAddr) != "" && proxyProbe != nil {

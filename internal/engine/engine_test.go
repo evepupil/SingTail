@@ -1190,3 +1190,124 @@ func TestGenerateSingBoxConfigMixedProxyModeAndValidation(t *testing.T) {
 		t.Fatalf("MixedProxyAddr(0) = %q, want %s", got, DefaultMixedProxy)
 	}
 }
+
+func TestGenerateSingBoxConfigWithCFRelaysAndSingBoxCheck(t *testing.T) {
+	relays := []contract.CFRelayNode{
+		{
+			ID:            "cf-tokyo",
+			Name:          "东京 VLESS",
+			Protocol:      contract.CFProtocolVLESS,
+			Transport:     contract.CFTransportWS,
+			ServerName:    "jp.example.com",
+			Host:          "jp.example.com",
+			Port:          443,
+			Path:          "/ws-secret?ed=2560",
+			UUID:          "11111111-2222-3333-4444-555555555555",
+			Fingerprint:   "chrome",
+			PreferredIPv4: "104.16.12.34",
+			PreferredIPv6: "2606:4700::6810:1234",
+			Enabled:       true,
+		},
+		{
+			ID:            "cf-sg",
+			Name:          "新加坡 Trojan",
+			Protocol:      contract.CFProtocolTrojan,
+			Transport:     contract.CFTransportHTTPUpgrade,
+			ServerName:    "sg.example.com",
+			Host:          "sg.example.com",
+			Port:          443,
+			Path:          "/hu",
+			Password:      "secret-trojan-pass",
+			Fingerprint:   "edge",
+			PreferredIPv4: "cf.090227.xyz",
+			Enabled:       true,
+		},
+	}
+
+	// 1. Standalone CF relays with zero Tailscale orgs + IPv6 transport mode
+	settings := contract.DefaultSystemSettings()
+	settings.ExitTransport = contract.TransportIPv6
+	raw, err := GenerateSingBoxConfigWithOptions(nil, nil, "cf-tokyo", contract.ModeRule, nil, nil, settings, ConfigOptions{
+		TargetGOOS: "windows",
+		CFRelays:   relays,
+	})
+	if err != nil {
+		t.Fatalf("GenerateSingBoxConfigWithOptions(cf-relays) failed: %v", err)
+	}
+
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal cf-relay config failed: %v", err)
+	}
+
+	outbounds := doc["outbounds"].([]any)
+	selector := outbounds[0].(map[string]any)
+	if selector["default"] != "cf-tokyo" {
+		t.Fatalf("expected selector default cf-tokyo, got %v", selector["default"])
+	}
+	selMembers := selector["outbounds"].([]any)
+	if !containsString(selMembers, "cf-tokyo") || !containsString(selMembers, "cf-sg") {
+		t.Fatalf("expected cf-tokyo and cf-sg in selector outbounds, got %+v", selMembers)
+	}
+
+	var tokyoOut, sgOut map[string]any
+	for _, item := range outbounds {
+		m := item.(map[string]any)
+		switch m["tag"] {
+		case "cf-tokyo":
+			tokyoOut = m
+		case "cf-sg":
+			sgOut = m
+		}
+	}
+	if tokyoOut == nil || tokyoOut["server"] != "2606:4700::6810:1234" || tokyoOut["type"] != "vless" {
+		t.Fatalf("expected cf-tokyo IPv6 preferred server, got %+v", tokyoOut)
+	}
+	tokyoTr := tokyoOut["transport"].(map[string]any)
+	if tokyoTr["type"] != "ws" || tokyoTr["path"] != "/ws-secret" || int(tokyoTr["max_early_data"].(float64)) != 2560 {
+		t.Fatalf("expected ws transport with extracted max_early_data=2560, got %+v", tokyoTr)
+	}
+	if sgOut == nil || sgOut["type"] != "trojan" || sgOut["server"] != "cf.090227.xyz" {
+		t.Fatalf("expected cf-sg domain server, got %+v", sgOut)
+	}
+	sgDR := sgOut["domain_resolver"].(map[string]any)
+	if sgDR["server"] != dnsCNTag || sgDR["strategy"] != "ipv6_only" {
+		t.Fatalf("expected cf-sg domain_resolver ipv6_only, got %+v", sgDR)
+	}
+	sgTr := sgOut["transport"].(map[string]any)
+	if sgTr["type"] != "httpupgrade" || sgTr["host"] != "sg.example.com" || sgTr["path"] != "/hu" {
+		t.Fatalf("expected httpupgrade transport, got %+v", sgTr)
+	}
+
+	// Verify CF preferred IPs are excluded from TUN routes to prevent routing loops
+	tunIn := doc["inbounds"].([]any)[0].(map[string]any)
+	tunExcludes := tunIn["route_exclude_address"].([]any)
+	if !containsString(tunExcludes, "104.16.12.34/32") || !containsString(tunExcludes, "2606:4700::6810:1234/128") {
+		t.Fatalf("expected CF preferred IPs in TUN route_exclude_address, got %+v", tunExcludes)
+	}
+
+	// Verify real sing-box check passes when bundled binary exists locally
+	candidates := []string{
+		filepath.Join("..", "..", "dist", "SingTail-windows-amd64-portable-latest", "bin", "sing-box.exe"),
+		filepath.Join("..", "..", "dist", "SingTail-windows-amd64-portable", "bin", "sing-box.exe"),
+		FindSingBoxBinary(),
+	}
+	binPath := ""
+	for _, c := range candidates {
+		if c != "" && isExecutableFile(c) {
+			binPath = c
+			break
+		}
+	}
+	if binPath != "" {
+		tmpDir := t.TempDir()
+		cfgPath := filepath.Join(tmpDir, "cf-check.json")
+		if err := os.WriteFile(cfgPath, raw, 0o644); err != nil {
+			t.Fatalf("write temp config: %v", err)
+		}
+		cmd := exec.Command(binPath, "check", "-D", tmpDir, "-c", cfgPath)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("real sing-box check failed for CF relay config: %v\noutput:\n%s\nconfig:\n%s", err, string(out), string(raw))
+		}
+	}
+}

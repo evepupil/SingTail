@@ -16,6 +16,7 @@ import (
 	"testing/fstest"
 
 	"github.com/singtail/singtail/internal/contract"
+	"github.com/singtail/singtail/internal/engine"
 )
 
 func doReq(t *testing.T, handler http.Handler, method, target string, body any) *httptest.ResponseRecorder {
@@ -736,5 +737,128 @@ func TestDaemonDualProxyModeSettingsAndReloadMatrix(t *testing.T) {
 	tunMTUChange.TunMTU = 1500
 	if !settingsRequireRuntimeReload(baseTun, tunMTUChange) {
 		t.Fatal("changing TunMTU while in TUN mode must require runtime reload")
+	}
+}
+
+func TestCFRelayFullAPILifecycleAndSanitizedExport(t *testing.T) {
+	srv, err := NewServerWithOptions(Options{
+		DataDir:          t.TempDir(),
+		RealNetworkProbe: false,
+		DemoMode:         false,
+	})
+	if err != nil {
+		t.Fatalf("NewServerWithOptions failed: %v", err)
+	}
+	defer func() { _ = srv.Close() }()
+
+	// 1. Presets endpoint returns built-in optimization sources
+	presetRec := doReq(t, srv, http.MethodGet, "/api/cf-relays/presets", nil)
+	if presetRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/cf-relays/presets status=%d body=%s", presetRec.Code, presetRec.Body.String())
+	}
+	var presets []contract.CFOptimizePreset
+	if err := json.Unmarshal(presetRec.Body.Bytes(), &presets); err != nil || len(presets) < 3 {
+		t.Fatalf("unexpected presets response: %v %+v", err, presets)
+	}
+
+	// 2. Create a dual-stack VLESS CF relay node
+	createRec := doReq(t, srv, http.MethodPost, "/api/cf-relays", map[string]any{
+		"name":          "东京主力 CF",
+		"protocol":      "vless",
+		"transport":     "ws",
+		"serverName":    "jp.example.com",
+		"port":          443,
+		"path":          "/ws?ed=2560",
+		"uuid":          "11111111-2222-3333-4444-555555555555",
+		"fingerprint":   "chrome",
+		"preferredIpv4": "104.16.12.34",
+		"preferredIpv6": "2606:4700::1234",
+		"enabled":       true,
+	})
+	if createRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/cf-relays failed: %d %s", createRec.Code, createRec.Body.String())
+	}
+	snap := decodeSnapshot(t, createRec)
+	if len(snap.CFRelays) != 1 || len(snap.ExitNodes) != 1 || snap.ExitNodes[0].Source != contract.ExitSourceCFRelay {
+		t.Fatalf("expected 1 first-class CF relay exit node, got cf=%+v exits=%+v", snap.CFRelays, snap.ExitNodes)
+	}
+	cfID := snap.CFRelays[0].ID
+
+	// 3. Import Clash Verge YAML (Trojan HTTPUpgrade)
+	clashYAML := `proxies:
+  - name: "新加坡 Clash"
+    type: trojan
+    server: "172.64.55.66"
+    port: 443
+    password: "super-secret-password"
+    sni: "sg.example.com"
+    client-fingerprint: edge
+    network: ws
+    ws-opts:
+      path: "/hu"
+      headers:
+        Host: "sg.example.com"
+      v2ray-http-upgrade: true
+`
+	impRec := doReq(t, srv, http.MethodPost, "/api/cf-relays/import", map[string]any{"rawText": clashYAML})
+	if impRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/cf-relays/import failed: %d %s", impRec.Code, impRec.Body.String())
+	}
+	var impResp contract.ImportCFRelaysResponse
+	if err := json.Unmarshal(impRec.Body.Bytes(), &impResp); err != nil || impResp.Imported != 1 {
+		t.Fatalf("unexpected import response: %v %+v", err, impResp)
+	}
+
+	// 4. Export to Clash Verge YAML (dual-stack) and URI (IPv6)
+	expClashRec := doReq(t, srv, http.MethodPost, "/api/cf-relays/export", map[string]any{
+		"nodeId":  cfID,
+		"format":  "clash",
+		"variant": "dual",
+	})
+	if expClashRec.Code != http.StatusOK {
+		t.Fatalf("POST /api/cf-relays/export clash failed: %d %s", expClashRec.Code, expClashRec.Body.String())
+	}
+	var expClash contract.ExportCFRelaysResponse
+	if err := json.Unmarshal(expClashRec.Body.Bytes(), &expClash); err != nil || expClash.Count != 2 || !strings.Contains(expClash.Content, "2606:4700::1234") {
+		t.Fatalf("unexpected clash export: %v %+v", err, expClash)
+	}
+
+	// 5. Switch active exit to imported CF relay node
+	sgID := impResp.Nodes[0].ID
+	swSnap := decodeSnapshot(t, doReq(t, srv, http.MethodPost, "/api/exit/switch", map[string]any{"exitId": sgID}))
+	if swSnap.ActiveExitID != sgID {
+		t.Fatalf("expected active exit switched to %s, got %s", sgID, swSnap.ActiveExitID)
+	}
+
+	// 6. Sanitized /api/export must never leak CF relay UUID or password
+	sanitizedRec := doReq(t, srv, http.MethodGet, "/api/export", nil)
+	sanitizedBody := sanitizedRec.Body.String()
+	if strings.Contains(sanitizedBody, "11111111-2222-3333-4444-555555555555") || strings.Contains(sanitizedBody, "super-secret-password") {
+		t.Fatalf("sanitized export leaked CF relay credentials:\n%s", sanitizedBody)
+	}
+
+	// 7. Traffic tracker attributes cf-<id> chains directly to cf-relay group + exact node ID
+	var tracker TrafficDeltaTracker
+	delta := tracker.Compute(contract.ModeRule, "cf-relay", engine.ClashConnectionsSnapshot{
+		DownloadTotal: 4096,
+		UploadTotal:   1024,
+		ConnTraffic: []engine.ClashConnTraffic{
+			{
+				ID:          "conn-cf-1",
+				Download:    4096,
+				Upload:      1024,
+				Chains:      []string{"默认出口", cfID},
+				RouteAction: contract.ActionExit,
+			},
+		},
+	})
+	if delta.DownBytes != 4096 || len(delta.ByOrg) != 1 || delta.ByOrg[0].OrgID != "cf-relay" || delta.ByOrg[0].NodeID != cfID {
+		t.Fatalf("unexpected CF traffic attribution: %+v", delta)
+	}
+
+	// 8. Delete CF relay node
+	delSnap := decodeSnapshot(t, doReq(t, srv, http.MethodDelete, "/api/cf-relays?id="+sgID, nil))
+	if len(delSnap.CFRelays) != 1 || delSnap.ActiveExitID != cfID {
+		t.Fatalf("expected fallback to remaining CF relay after delete, got active=%s cf=%+v", delSnap.ActiveExitID, delSnap.CFRelays)
 	}
 }
