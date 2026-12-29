@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { BrandMark } from "./components/BrandMark";
+import { CFRelayModals } from "./components/CFRelayModals";
 import { CmdkPalette } from "./components/CmdkPalette";
 import { Modals } from "./components/Modals";
 import { SharpSwitch } from "./components/SharpSwitch";
@@ -24,6 +25,7 @@ import {
 } from "./state/selectors";
 import { SIDEBAR_PROXY_MODE_OPTIONS } from "./state/networkSettings";
 import type {
+  CFRelayNode,
   DashboardSnapshot,
   ExitTransportMode,
   OrgLoginSession,
@@ -81,6 +83,8 @@ export function App() {
   const [trafficPeriod, setTrafficPeriod] = useState<TrafficPeriodKey>("live");
   const [cmdkOpen, setCmdkOpen] = useState(false);
   const [activeModal, setActiveModal] = useState<ModalKind>(null);
+  const [cfModalNodeId, setCfModalNodeId] = useState<string | null>(null);
+  const [cfModalImportTab, setCfModalImportTab] = useState(false);
   const [connPaused, setConnPaused] = useState(false);
   const [pinging, setPinging] = useState(false);
   const [refreshingProviders, setRefreshingProviders] = useState(false);
@@ -270,6 +274,51 @@ export function App() {
     [mergeSnapshot, showToast],
   );
 
+  const openModal = useCallback(
+    (
+      modal: Exclude<ModalKind, null>,
+      opts?: { nodeId?: string | null; importTab?: boolean },
+    ) => {
+      setCfModalNodeId(opts?.nodeId ?? null);
+      setCfModalImportTab(Boolean(opts?.importTab));
+      setActiveModal(modal);
+    },
+    [],
+  );
+
+  const handleSaveCFRelay = useCallback(
+    async (node: CFRelayNode): Promise<boolean> => {
+      const data = await runMutation(
+        () => daemonClient.upsertCFRelay(node),
+        node.id ? "CF 中转节点已更新" : "已添加 CF 中转节点",
+      );
+      return data !== null;
+    },
+    [runMutation],
+  );
+
+  const handleDeleteCFRelay = useCallback(
+    (id: string) => {
+      void runMutation(() => daemonClient.deleteCFRelay(id), "已删除 CF 中转节点");
+    },
+    [runMutation],
+  );
+
+  const handleImportCFRelays = useCallback(
+    async (rawText: string): Promise<boolean> => {
+      try {
+        const res = await daemonClient.importCFRelays(rawText);
+        mergeSnapshot(res.snapshot, true);
+        showToast(`已导入 ${res.imported} 个 CF 中转节点`);
+        return true;
+      } catch (err: unknown) {
+        showToast(err instanceof Error ? err.message : "导入失败", true);
+        return false;
+      }
+    },
+    [mergeSnapshot, showToast],
+  );
+
   const handleChangePeriod = useCallback(
     (period: TrafficPeriodKey) => {
       setTrafficPeriod(period);
@@ -291,7 +340,8 @@ export function App() {
     const modeLabel = currentProxyMode === "mixed" ? "混合代理" : "虚拟网卡";
     const needsPrivilege =
       currentProxyMode === "tun" ||
-      (Boolean(snapshot.settings.exitTransport) &&
+      (snapshot.orgs.length > 0 &&
+        Boolean(snapshot.settings.exitTransport) &&
         snapshot.settings.exitTransport !== "auto");
 
     tunPendingRef.current = pendingAction;
@@ -404,7 +454,7 @@ export function App() {
           const displayIp =
             current.publicIp && current.publicIp !== "-"
               ? current.publicIp
-              : current.tailscaleIp;
+              : current.endpoint || current.tailscaleIp;
           showToast(
             displayIp
               ? `已切换至 ${current.label} (${displayIp})`
@@ -681,7 +731,11 @@ export function App() {
       label: "实时连接",
       count: snapshot?.connections.length ?? 0,
     },
-    { id: "settings", label: "设置", count: snapshot?.orgs.length ?? 0 },
+    {
+      id: "settings",
+      label: "设置",
+      count: (snapshot?.orgs.length ?? 0) + (snapshot?.cfRelays?.length ?? 0),
+    },
   ];
 
   const renderNavIcon = (id: ViewId) => {
@@ -953,7 +1007,7 @@ export function App() {
                   {activeExit
                     ? (activeExit.publicIp && activeExit.publicIp !== "-"
                         ? activeExit.publicIp
-                        : activeExit.tailscaleIp) || "—"
+                        : activeExit.endpoint || activeExit.tailscaleIp) || "—"
                     : "—"}
                 </div>
               </div>
@@ -1003,6 +1057,7 @@ export function App() {
                 verifyingExitId={snapshot.verifyingExitId}
                 bannerNotice={snapshot.bannerNotice}
                 orgs={snapshot.orgs}
+                cfRelays={snapshot.cfRelays ?? []}
                 exitNodes={snapshot.exitNodes}
                 connectionsCount={snapshot.connections.length}
                 traffic={snapshot.traffic}
@@ -1016,7 +1071,7 @@ export function App() {
                 onPingNodes={handlePingNodes}
                 onElevatePrivilege={handleElevatePrivilege}
                 onDismissBanner={handleDismissBanner}
-                onOpenModal={setActiveModal}
+                onOpenModal={openModal}
               />
             ) : activeView === "rules" ? (
               <RulesView
@@ -1045,6 +1100,7 @@ export function App() {
             ) : (
               <SettingsView
                 orgs={snapshot.orgs}
+                cfRelays={snapshot.cfRelays ?? []}
                 exitNodes={snapshot.exitNodes}
                 rules={snapshot.rules}
                 settings={snapshot.settings}
@@ -1053,8 +1109,9 @@ export function App() {
                 coreVersion={snapshot.coreVersion}
                 onSyncOrg={handleSyncOrg}
                 onRemoveOrg={handleRemoveOrg}
+                onDeleteCFRelay={handleDeleteCFRelay}
                 onUpdateSettings={handleUpdateSettings}
-                onOpenModal={setActiveModal}
+                onOpenModal={openModal}
                 onToast={showToast}
               />
             )}
@@ -1078,13 +1135,27 @@ export function App() {
         onToast={showToast}
       />
 
+      <CFRelayModals
+        activeModal={activeModal}
+        cfRelays={snapshot?.cfRelays ?? []}
+        editingNodeId={cfModalNodeId}
+        initialImportTab={cfModalImportTab}
+        defaultOptimizeSourceUrl={snapshot?.settings.cfOptimizeSourceUrl}
+        onClose={() => setActiveModal(null)}
+        onOpenModal={openModal}
+        onSaveNode={handleSaveCFRelay}
+        onImportNodes={handleImportCFRelays}
+        onSnapshotUpdated={(snap) => mergeSnapshot(snap, true)}
+        onToast={showToast}
+      />
+
       <CmdkPalette
         open={cmdkOpen}
         exitNodes={snapshot?.exitNodes ?? []}
         onClose={() => setCmdkOpen(false)}
         onSelectExit={(id) => void handleSwitchExit(id)}
         onSelectView={setActiveView}
-        onOpenModal={setActiveModal}
+        onOpenModal={(modal) => openModal(modal)}
       />
 
       <div id="toast-stack" className="toast-stack" aria-live="polite">

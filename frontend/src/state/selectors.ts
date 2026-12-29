@@ -16,6 +16,9 @@ export type ModalKind =
   | "add-org"
   | "add-provider"
   | "export-config"
+  | "cf-relay-edit"
+  | "cf-relay-optimize"
+  | "cf-relay-export"
   | null;
 
 export interface CmdkItem {
@@ -115,7 +118,7 @@ export function getExitIpDisplay(exitNode: ExitNode | undefined): {
   const hasPublicIp = publicIp !== "" && publicIp !== "-";
   if (!hasPublicIp) {
     return {
-      ipText: exitNode.tailscaleIp.trim() || "—",
+      ipText: exitNode.endpoint?.trim() || exitNode.tailscaleIp.trim() || "—",
       badgeText: "待探测",
       badgeClass: "tag-sharp tag-amber",
     };
@@ -135,10 +138,13 @@ export function getExitIpDisplay(exitNode: ExitNode | undefined): {
 }
 
 export function getExitRelayDisplay(
-  node: Pick<ExitNode, "relayMode" | "ipv6Capable">,
+  node: Pick<ExitNode, "relayMode" | "ipv6Capable" | "source">,
   exitTransport: ExitTransportMode = "auto",
 ): { text: string; isRelay: boolean } {
   const rawMode = node.relayMode.trim();
+  if (node.source === "cf-relay" || rawMode.startsWith("CF")) {
+    return { text: rawMode || "CF 中转", isRelay: false };
+  }
   const isBaseRelay = rawMode === "中继";
 
   if (exitTransport === "ipv6") {
@@ -261,6 +267,9 @@ export function getLatencyMeta(
   if (!healthy) {
     return { text: "超时", tagClass: "tag-sharp tag-red" };
   }
+  if (ms <= 0) {
+    return { text: "待测速", tagClass: "tag-sharp" };
+  }
   if (ms <= 70) {
     return { text: `${ms} ms`, tagClass: "tag-sharp tag-green" };
   }
@@ -296,7 +305,9 @@ export function buildCmdkItems(
       .filter((n) => n.healthy)
       .map((n) => {
         const displayIp =
-          n.publicIp && n.publicIp !== "-" ? n.publicIp : n.tailscaleIp;
+          n.publicIp && n.publicIp !== "-"
+            ? n.publicIp
+            : n.endpoint || n.tailscaleIp;
         return {
           kind: "出口" as const,
           label: displayIp ? `${n.label} (${displayIp})` : n.label,
@@ -309,6 +320,8 @@ export function buildCmdkItems(
     { kind: "视图", label: "规则集", sub: "", cmd: "view:providers" },
     { kind: "视图", label: "实时连接", sub: "", cmd: "view:connections" },
     { kind: "视图", label: "设置", sub: "", cmd: "view:settings" },
+    { kind: "动作", label: "添加 CF 中转节点", sub: "VLESS / Trojan / Clash 导入", cmd: "modal:cf-relay-edit" },
+    { kind: "动作", label: "CF 优选 IP 测速", sub: "IPv4 / IPv6 双栈优选", cmd: "modal:cf-relay-optimize" },
     { kind: "动作", label: "新建规则", sub: "", cmd: "modal:add-rule" },
     { kind: "动作", label: "导入规则文件", sub: "", cmd: "modal:import-rules" },
   ];

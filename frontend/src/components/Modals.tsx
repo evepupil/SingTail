@@ -406,11 +406,19 @@ export function Modals({
     }
   };
 
+  const isManagedModal =
+    activeModal === "add-rule" ||
+    activeModal === "pick-app" ||
+    activeModal === "import-rules" ||
+    activeModal === "add-org" ||
+    activeModal === "add-provider" ||
+    activeModal === "export-config";
+
   return (
     <div
       id="modal-backdrop"
       className="modal-backdrop"
-      hidden={activeModal === null}
+      hidden={!isManagedModal}
       onClick={(e) => {
         if (e.target === e.currentTarget) {
           onClose();

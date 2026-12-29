@@ -1233,6 +1233,63 @@ button:disabled {
   max-height: calc(100dvh - 48px);
 }
 
+.modal-panel.is-wide {
+  width: min(760px, 100%);
+}
+
+.cf-form-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+@media (max-width: 640px) {
+  .cf-form-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.cf-form-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-code);
+}
+
+.cf-winner-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  background: var(--border-hairline);
+  border: 1px solid var(--border-hairline);
+}
+
+.cf-winner-cell {
+  padding: 10px 12px;
+  background: var(--bg-code);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.cf-card-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-hairline);
+}
+
+.cf-table-scroll {
+  max-height: 260px;
+  overflow-y: auto;
+  border: 1px solid var(--border-hairline);
+}
+
 .modal-head {
   display: flex;
   align-items: center;

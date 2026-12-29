@@ -3,6 +3,7 @@ import { TrafficCanvas } from "../components/TrafficCanvas";
 import { EXIT_TRANSPORT_OPTIONS } from "../state/networkSettings";
 import {
   type BreakdownTab,
+  type CFRelayNode,
   type ExitNode,
   type ExitTransportMode,
   type Organization,
@@ -33,6 +34,7 @@ interface OverviewViewProps {
   verifyingExitId?: string;
   bannerNotice?: { kind: "verifying" | "rollback"; text: string } | null;
   orgs: readonly Organization[];
+  cfRelays: readonly CFRelayNode[];
   exitNodes: readonly ExitNode[];
   connectionsCount: number;
   traffic: TrafficReport;
@@ -46,7 +48,10 @@ interface OverviewViewProps {
   onPingNodes: () => void;
   onElevatePrivilege: () => void;
   onDismissBanner: () => void;
-  onOpenModal: (modal: Exclude<ModalKind, null>) => void;
+  onOpenModal: (
+    modal: Exclude<ModalKind, null>,
+    opts?: { nodeId?: string | null; importTab?: boolean },
+  ) => void;
 }
 
 const PERIOD_TABS: ReadonlyArray<{ id: TrafficPeriodKey; label: string }> = [
@@ -67,6 +72,7 @@ export function OverviewView({
   verifyingExitId,
   bannerNotice,
   orgs,
+  cfRelays,
   exitNodes,
   connectionsCount,
   traffic,
@@ -102,8 +108,11 @@ export function OverviewView({
     }));
 
   const nodeStats = [...traffic.byNode].sort((a, b) => b.totalGB - a.totalGB);
+  const hasCFRelays = cfRelays.length > 0;
   const effectiveOrgFilter =
-    selectedOrgFilter === "all" || orgs.some((o) => o.id === selectedOrgFilter)
+    selectedOrgFilter === "all" ||
+    (selectedOrgFilter === "cf-relay" && hasCFRelays) ||
+    orgs.some((o) => o.id === selectedOrgFilter)
       ? selectedOrgFilter
       : "all";
   const filteredNodes = filterExitNodesByOrg(exitNodes, effectiveOrgFilter);
@@ -135,6 +144,14 @@ export function OverviewView({
           </button>
           <button
             type="button"
+            className="btn-hairline"
+            data-testid="btn-add-cf-relay"
+            onClick={() => onOpenModal("cf-relay-edit", { nodeId: null })}
+          >
+            + CF 中转
+          </button>
+          <button
+            type="button"
             className="btn-lime"
             data-testid="btn-add-org"
             onClick={() => onOpenModal("add-org")}
@@ -155,7 +172,7 @@ export function OverviewView({
           </div>
         )}
 
-        {coreAvailable && !privileged && (proxyMode === "tun" || exitTransport !== "auto") && (
+        {coreAvailable && !privileged && (proxyMode === "tun" || (orgs.length > 0 && exitTransport !== "auto")) && (
           <div
             className="inline-banner is-rollback"
             role="status"
@@ -424,7 +441,7 @@ export function OverviewView({
           </div>
         </section>
 
-        {orgs.length === 0 ? (
+        {orgs.length === 0 && !hasCFRelays ? (
           <section
             className="empty-box"
             aria-label="出口节点"
@@ -437,19 +454,29 @@ export function OverviewView({
                 color: "var(--text-primary)",
               }}
             >
-              尚未挂载 Tailscale 组织
+              尚未配置出口节点
             </div>
             <div style={{ fontSize: 12.5, color: "var(--text-muted)" }}>
-              登录 Tailscale 账号后将自动拉取组织内所有可用的出口节点
+              挂载 Tailscale 组织或添加内置 CF 中转（支持双栈优选与 Clash 互通）即可使用
             </div>
-            <button
-              type="button"
-              className="btn-lime"
-              data-testid="btn-empty-add-org"
-              onClick={() => onOpenModal("add-org")}
-            >
-              + 挂载 Tailscale 组织
-            </button>
+            <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+              <button
+                type="button"
+                className="btn-lime"
+                data-testid="btn-empty-add-org"
+                onClick={() => onOpenModal("add-org")}
+              >
+                + 挂载 Tailscale 组织
+              </button>
+              <button
+                type="button"
+                className="btn-hairline"
+                data-testid="btn-empty-add-cf"
+                onClick={() => onOpenModal("cf-relay-edit", { nodeId: null })}
+              >
+                + 添加 CF 中转
+              </button>
+            </div>
           </section>
         ) : (
           <>
@@ -462,6 +489,16 @@ export function OverviewView({
                 >
                   全部 ({exitNodes.length})
                 </button>
+                {hasCFRelays && (
+                  <button
+                    type="button"
+                    className={`seg-tab ${effectiveOrgFilter === "cf-relay" ? "is-active" : ""}`}
+                    data-testid="filter-cf-relay"
+                    onClick={() => setSelectedOrgFilter("cf-relay")}
+                  >
+                    CF 中转 ({cfRelays.length})
+                  </button>
+                )}
                 {orgs.map((org) => {
                   const count = exitNodes.filter((n) => n.orgId === org.id).length;
                   return (
@@ -502,19 +539,27 @@ export function OverviewView({
                 {filteredNodes.map((node) => {
                   const isSelected = node.id === activeExitId;
                   const isVerifying = node.id === verifyingExitId;
+                  const isCF = node.source === "cf-relay";
                   const latency = getLatencyMeta(node.latencyMs, node.healthy);
                   const relayMeta = getExitRelayDisplay(node, exitTransport);
                   const nodeDisplayIp =
                     node.publicIp && node.publicIp !== "-"
                       ? node.publicIp
-                      : node.tailscaleIp || "待探测";
+                      : node.endpoint || node.tailscaleIp || "待探测";
                   return (
-                    <button
+                    <div
                       key={node.id}
-                      type="button"
+                      role="button"
+                      tabIndex={0}
                       className={`exit-card ${isSelected ? "is-selected" : ""} ${!node.online ? "is-offline" : ""}`}
                       data-testid={`exit-card-${node.id}`}
                       onClick={() => onSwitchExit(node.id)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          onSwitchExit(node.id);
+                        }
+                      }}
                     >
                       <div className="exit-card-head">
                         <div className="exit-node-title">
@@ -553,7 +598,7 @@ export function OverviewView({
                           color: "var(--text-muted)",
                         }}
                       >
-                        <span className="truncate">
+                        <span className="truncate" title={nodeDisplayIp}>
                           {node.orgName} ·{" "}
                           <strong style={{ color: "var(--text-primary)", fontWeight: 500 }}>
                             {nodeDisplayIp}
@@ -561,16 +606,65 @@ export function OverviewView({
                         </span>
                         <span
                           style={{
-                            color: relayMeta.isRelay
-                              ? "var(--status-amber)"
-                              : "var(--status-green)",
+                            color: isCF
+                              ? "var(--status-cyan)"
+                              : relayMeta.isRelay
+                                ? "var(--status-amber)"
+                                : "var(--status-green)",
                             flexShrink: 0,
                           }}
                         >
                           {relayMeta.text}
                         </span>
                       </div>
-                    </button>
+
+                      {isCF && (
+                        <div
+                          className="cf-card-actions"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <span
+                            className="font-mono-ui truncate"
+                            style={{ fontSize: 11, color: "var(--text-subtle)" }}
+                            title={node.endpoint || node.hostname}
+                          >
+                            {node.region}
+                            {node.speedMbps && node.speedMbps > 0
+                              ? ` · ${node.speedMbps.toFixed(1)} MB/s`
+                              : ""}
+                          </span>
+                          <div style={{ display: "flex", gap: 4, flexShrink: 0 }}>
+                            <button
+                              type="button"
+                              className="btn-hairline btn-sm"
+                              onClick={() =>
+                                onOpenModal("cf-relay-optimize", { nodeId: node.id })
+                              }
+                            >
+                              优选
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-hairline btn-sm"
+                              onClick={() =>
+                                onOpenModal("cf-relay-export", { nodeId: node.id })
+                              }
+                            >
+                              导出
+                            </button>
+                            <button
+                              type="button"
+                              className="btn-hairline btn-sm"
+                              onClick={() =>
+                                onOpenModal("cf-relay-edit", { nodeId: node.id })
+                              }
+                            >
+                              编辑
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
                   );
                 })}
               </section>

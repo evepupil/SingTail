@@ -272,6 +272,44 @@ describe("exit selectors", () => {
       text: "中继",
       isRelay: true,
     });
+    expect(getExitRelayDisplay({ source: "cf-relay", relayMode: "CF · 双栈优选", ipv6Capable: true }, "auto")).toEqual({
+      text: "CF · 双栈优选",
+      isRelay: false,
+    });
+    expect(getExitRelayDisplay({ source: "cf-relay", relayMode: "CF · IPv6 优选", ipv6Capable: true }, "ipv6")).toEqual({
+      text: "CF · IPv6 优选",
+      isRelay: false,
+    });
+  });
+
+  it("displays CF relay endpoint fallback when publicIp is not yet probed", () => {
+    const cfExit: ExitNode = {
+      id: "cf-tokyo",
+      source: "cf-relay",
+      cfRelayId: "cf-tokyo",
+      orgId: "cf-relay",
+      orgName: "CF 中转",
+      hostname: "jp.example.com",
+      label: "东京 CF",
+      tailscaleIp: "",
+      endpoint: "104.16.12.34",
+      publicIp: "-",
+      region: "HKG 香港",
+      relayMode: "CF · 双栈优选",
+      latencyMs: 0,
+      online: true,
+      healthy: true,
+      ipv6Capable: true,
+    };
+    expect(getExitIpDisplay(cfExit)).toEqual({
+      ipText: "104.16.12.34",
+      badgeText: "待探测",
+      badgeClass: "tag-sharp tag-amber",
+    });
+    expect(getLatencyMeta(0, true)).toEqual({
+      text: "待测速",
+      tagClass: "tag-sharp",
+    });
   });
 });
 

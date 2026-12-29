@@ -1,5 +1,12 @@
 import type {
+  CFOptimizePreset,
+  CFOptimizeRequest,
+  CFOptimizeResponse,
+  CFRelayNode,
   DashboardSnapshot,
+  ExportCFRelaysRequest,
+  ExportCFRelaysResponse,
+  ImportCFRelaysResponse,
   OrgLoginSession,
   RoutingMode,
   RuleAction,
@@ -246,6 +253,47 @@ export const daemonClient = {
     return requestJson<{ ok: boolean }>("/api/browser/open", {
       method: "POST",
       body: JSON.stringify({ url }),
+    });
+  },
+
+  getCFRelayPresets(): Promise<CFOptimizePreset[]> {
+    return requestJson<CFOptimizePreset[]>("/api/cf-relays/presets");
+  },
+
+  upsertCFRelay(node: CFRelayNode): Promise<DashboardSnapshot> {
+    return requestJson<DashboardSnapshot>("/api/cf-relays", {
+      method: "POST",
+      body: JSON.stringify(node),
+    });
+  },
+
+  deleteCFRelay(id: string): Promise<DashboardSnapshot> {
+    return requestJson<DashboardSnapshot>(
+      `/api/cf-relays?id=${encodeURIComponent(id)}`,
+      {
+        method: "DELETE",
+      },
+    );
+  },
+
+  importCFRelays(rawText: string): Promise<ImportCFRelaysResponse> {
+    return requestJson<ImportCFRelaysResponse>("/api/cf-relays/import", {
+      method: "POST",
+      body: JSON.stringify({ rawText }),
+    });
+  },
+
+  exportCFRelays(req: ExportCFRelaysRequest): Promise<ExportCFRelaysResponse> {
+    return requestJson<ExportCFRelaysResponse>("/api/cf-relays/export", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  },
+
+  optimizeCFRelays(req: CFOptimizeRequest): Promise<CFOptimizeResponse> {
+    return requestJson<CFOptimizeResponse>("/api/cf-relays/optimize", {
+      method: "POST",
+      body: JSON.stringify(req),
     });
   },
 };

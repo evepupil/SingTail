@@ -3,6 +3,13 @@
 export type RoutingMode = "rule" | "global" | "direct";
 export type ExitTransportMode = "auto" | "ipv6" | "ipv4";
 export type ProxyMode = "tun" | "mixed";
+export type ExitSource = "tailscale" | "cf-relay";
+export type CFProtocol = "vless" | "trojan";
+export type CFTransport = "ws" | "httpupgrade";
+export type CFPreferredStack = "auto" | "ipv4" | "ipv6";
+export type CFExportFormat = "clash" | "uri" | "singbox";
+export type CFExportVariant = "active" | "ipv4" | "ipv6" | "dual";
+export type CFOptimizeSourceMode = "official" | "domains" | "online" | "custom";
 export type RuleAction = "EXIT" | "DIRECT" | "FALLBACK_PROXY" | "REJECT";
 export type RuleType =
   | "DOMAIN-SUFFIX"
@@ -28,18 +35,116 @@ export interface Organization {
 
 export interface ExitNode {
   id: string;
+  source?: ExitSource;
+  cfRelayId?: string;
   orgId: string;
   orgName: string;
   hostname: string;
   label: string;
   tailscaleIp: string;
+  endpoint?: string;
   publicIp: string;
   region: string;
   relayMode: string;
   latencyMs: number;
+  speedMbps?: number;
   online: boolean;
   healthy: boolean;
   ipv6Capable?: boolean;
+}
+
+export interface CFRelayNode {
+  id: string;
+  name: string;
+  protocol: CFProtocol;
+  transport: CFTransport;
+  serverName: string;
+  host?: string;
+  port: number;
+  path: string;
+  uuid?: string;
+  password?: string;
+  fingerprint?: string;
+  insecure?: boolean;
+  alpn?: string[];
+  preferredIpv4?: string;
+  preferredIpv6?: string;
+  preferredStack?: CFPreferredStack;
+  optimizeSource?: string;
+  enabled: boolean;
+  publicIp?: string;
+  colo?: string;
+  latencyMs?: number;
+  speedMbps?: number;
+  lastOptimizedAt?: string;
+}
+
+export interface CFOptimizePreset {
+  id: string;
+  name: string;
+  kind: "official" | "domains" | "api" | "domain_direct";
+  value: string;
+  description: string;
+  supportsIpv4: boolean;
+  supportsIpv6: boolean;
+}
+
+export interface CFOptimizeRequest {
+  nodeId?: string;
+  targetStack?: CFPreferredStack;
+  sourceMode?: CFOptimizeSourceMode;
+  sourceUrl?: string;
+  customCandidates?: string;
+  serverName?: string;
+  port?: number;
+  applyBest?: boolean;
+  sampleCount?: number;
+  speedTestCount?: number;
+}
+
+export interface CFOptimizeCandidate {
+  address: string;
+  family: "ipv4" | "ipv6";
+  port: number;
+  latencyMs: number;
+  speedMbps: number;
+  colo?: string;
+  coloName?: string;
+  source?: string;
+  sniVerified: boolean;
+  score: number;
+}
+
+export interface CFOptimizeResponse {
+  candidates: CFOptimizeCandidate[];
+  bestIpv4?: CFOptimizeCandidate | null;
+  bestIpv6?: CFOptimizeCandidate | null;
+  appliedNodeId?: string;
+  sourceSummary: string;
+  warning?: string;
+  testedCount: number;
+  durationMs: number;
+  snapshot?: DashboardSnapshot | null;
+}
+
+export interface ImportCFRelaysResponse {
+  imported: number;
+  nodes: CFRelayNode[];
+  snapshot: DashboardSnapshot;
+}
+
+export interface ExportCFRelaysRequest {
+  nodeId?: string;
+  format: CFExportFormat;
+  variant: CFExportVariant;
+}
+
+export interface ExportCFRelaysResponse {
+  format: CFExportFormat;
+  variant: CFExportVariant;
+  filename: string;
+  content: string;
+  count: number;
 }
 
 export interface OrgLoginSession {
@@ -141,6 +246,7 @@ export interface SystemSettings {
   cnDnsServer: string;
   proxyDnsServer: string;
   blockVideoP2p: boolean;
+  cfOptimizeSourceUrl?: string;
 }
 
 export interface DashboardSnapshot {
@@ -154,6 +260,7 @@ export interface DashboardSnapshot {
   verifyingExitId?: string;
   bannerNotice?: BannerNotice | null;
   orgs: Organization[];
+  cfRelays?: CFRelayNode[];
   exitNodes: ExitNode[];
   rules: Rule[];
   providers: RuleProvider[];

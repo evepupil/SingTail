@@ -24,6 +24,7 @@ import {
 } from "../state/networkSettings";
 import type { ModalKind } from "../state/selectors";
 import type {
+  CFRelayNode,
   ExitNode,
   Organization,
   ProxyMode,
@@ -34,6 +35,7 @@ import type {
 
 interface SettingsViewProps {
   orgs: readonly Organization[];
+  cfRelays: readonly CFRelayNode[];
   exitNodes: readonly ExitNode[];
   rules: readonly Rule[];
   settings: SystemSettings;
@@ -42,13 +44,18 @@ interface SettingsViewProps {
   coreVersion?: string;
   onSyncOrg: (orgId: string) => void;
   onRemoveOrg: (orgId: string) => void;
+  onDeleteCFRelay: (id: string) => void;
   onUpdateSettings: (next: SystemSettings) => Promise<boolean>;
-  onOpenModal: (modal: Exclude<ModalKind, null>) => void;
+  onOpenModal: (
+    modal: Exclude<ModalKind, null>,
+    opts?: { nodeId?: string | null; importTab?: boolean },
+  ) => void;
   onToast: (message: string, isError?: boolean) => void;
 }
 
 export function SettingsView({
   orgs,
+  cfRelays,
   exitNodes,
   rules,
   settings,
@@ -57,6 +64,7 @@ export function SettingsView({
   coreVersion,
   onSyncOrg,
   onRemoveOrg,
+  onDeleteCFRelay,
   onUpdateSettings,
   onOpenModal,
   onToast,
@@ -325,6 +333,143 @@ export function SettingsView({
                         onClick={() => onRemoveOrg(org.id)}
                       >
                         移除
+                      </button>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </section>
+
+          <section className="settings-block" aria-label="CF 中转节点">
+            <div className="settings-block-head">
+              <span className="eyebrow-mono">
+                CF 中转节点 ({cfRelays.length})
+              </span>
+              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <button
+                  type="button"
+                  className="btn-hairline btn-sm"
+                  data-testid="btn-settings-import-cf"
+                  onClick={() =>
+                    onOpenModal("cf-relay-edit", { nodeId: null, importTab: true })
+                  }
+                >
+                  导入 Clash / 链接
+                </button>
+                {cfRelays.length > 0 && (
+                  <button
+                    type="button"
+                    className="btn-hairline btn-sm"
+                    data-testid="btn-settings-export-cf"
+                    onClick={() =>
+                      onOpenModal("cf-relay-export", { nodeId: null })
+                    }
+                  >
+                    导出 Clash
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="btn-lime btn-sm"
+                  data-testid="btn-settings-add-cf"
+                  onClick={() =>
+                    onOpenModal("cf-relay-edit", { nodeId: null, importTab: false })
+                  }
+                >
+                  + 添加节点
+                </button>
+              </div>
+            </div>
+            {cfRelays.length === 0 ? (
+              <div
+                className="settings-row"
+                style={{ color: "var(--text-subtle)" }}
+                data-testid="empty-settings-cf"
+              >
+                暂无 CF 中转节点
+              </div>
+            ) : (
+              cfRelays.map((node) => {
+                const stackSummary = [
+                  node.preferredIpv4 ? `v4:${node.preferredIpv4}` : "",
+                  node.preferredIpv6 ? `v6:${node.preferredIpv6}` : "",
+                ]
+                  .filter(Boolean)
+                  .join(" · ");
+                return (
+                  <div key={node.id} className="settings-row">
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 8,
+                        minWidth: 0,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <span
+                        className={`status-dot ${node.enabled ? "is-green" : ""}`}
+                      />
+                      <span
+                        style={{ fontWeight: 600, color: "var(--text-primary)" }}
+                      >
+                        {node.name}
+                      </span>
+                      <span className="tag-sharp tag-cyan font-mono-ui">
+                        {node.protocol.toUpperCase()} ·{" "}
+                        {node.transport === "httpupgrade" ? "HTTPUpgrade" : "WS"}
+                      </span>
+                      <span
+                        className="font-mono-ui truncate"
+                        style={{ fontSize: 12, color: "var(--text-muted)" }}
+                        title={stackSummary || node.serverName}
+                      >
+                        {stackSummary || node.serverName}
+                      </span>
+                    </div>
+                    <div
+                      style={{
+                        display: "flex",
+                        alignItems: "center",
+                        gap: 6,
+                        flexShrink: 0,
+                      }}
+                    >
+                      <button
+                        type="button"
+                        className="btn-hairline btn-sm"
+                        onClick={() =>
+                          onOpenModal("cf-relay-optimize", { nodeId: node.id })
+                        }
+                      >
+                        优选
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-hairline btn-sm"
+                        onClick={() =>
+                          onOpenModal("cf-relay-export", { nodeId: node.id })
+                        }
+                      >
+                        导出
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-hairline btn-sm"
+                        onClick={() =>
+                          onOpenModal("cf-relay-edit", { nodeId: node.id })
+                        }
+                      >
+                        编辑
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-danger btn-sm"
+                        data-testid={`btn-delete-cf-${node.id}`}
+                        onClick={() => onDeleteCFRelay(node.id)}
+                      >
+                        删除
                       </button>
                     </div>
                   </div>
